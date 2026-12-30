@@ -4,6 +4,7 @@ import {
   Save, Share2, Undo2, Redo2, Trash2, Users, Settings,
   Megaphone, GraduationCap, PenTool, Sun, Moon, Columns2,
   ZoomIn, ZoomOut, Download, FileJson, Grid, Check, Lock, Unlock,
+  FilePlus, FolderOpen, ImagePlus, Printer, FolderUp,
 } from 'lucide-react';
 
 export function TopHeaderBar({
@@ -30,6 +31,12 @@ export function TopHeaderBar({
   onClear,
   onSavePng,
   onExportJson,
+  onNewBoard,
+  onOpenPdfOrFile,
+  onImportImageToCanvas,
+  onPrintBoard,
+  onOpenFiles,
+  sharedFileCount,
   onCopyCode,
   onOpenPeople,
   onOpenSettings,
@@ -94,11 +101,28 @@ export function TopHeaderBar({
                   >
                     {menuName === 'file' ? (
                       <>
+                        <button type="button" onClick={() => { onNewBoard?.(); setOpenMenu(null); }}>
+                          <FilePlus size={15} /> New Board
+                        </button>
+                        <button type="button" onClick={() => { onOpenPdfOrFile?.(); setOpenMenu(null); }}>
+                          <FolderOpen size={15} /> Open PDF / Document...
+                        </button>
+                        <button type="button" onClick={() => { onImportImageToCanvas?.(); setOpenMenu(null); }}>
+                          <ImagePlus size={15} /> Import Image to Canvas
+                        </button>
+                        <div className="sel-sep" />
                         <button type="button" onClick={() => { onSavePng(); setOpenMenu(null); }}>
-                          <Download size={15} /> Save Board PNG
+                          <Download size={15} /> Save as PNG
                         </button>
                         <button type="button" onClick={() => { onExportJson(); setOpenMenu(null); }}>
-                          <FileJson size={15} /> Export Strokes JSON
+                          <FileJson size={15} /> Export Project JSON
+                        </button>
+                        <button type="button" onClick={() => { onPrintBoard?.(); setOpenMenu(null); }}>
+                          <Printer size={15} /> Print
+                        </button>
+                        <div className="sel-sep" />
+                        <button type="button" onClick={() => { onOpenFiles?.(); setOpenMenu(null); }}>
+                          <FolderUp size={15} /> Shared Files ({sharedFileCount || 0})
                         </button>
                         <button type="button" onClick={() => { handleCopy(); setOpenMenu(null); }}>
                           <Share2 size={15} /> Copy Class Code

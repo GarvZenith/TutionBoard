@@ -70,7 +70,7 @@ function createClassroomServer(options = {}) {
   const port = Number(options.port !== undefined ? options.port : process.env.PORT || 3000);
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   const publicDir = path.join(__dirname, 'public');
   app.use(express.static(publicDir));
@@ -128,10 +128,69 @@ function createClassroomServer(options = {}) {
     }
   });
 
+  app.post('/api/rooms/:code/files', (req, res) => {
+    const code = sanitizeCode(req.params.code);
+    const room = rooms.get(code);
+    if (!room) return res.status(404).json({ ok: false, error: 'Room not found' });
+    const { name, mime, dataBase64, senderName, senderRole } = req.body || {};
+    if (!name || !dataBase64 || typeof dataBase64 !== 'string') {
+      return res.status(400).json({ ok: false, error: 'Missing file payload' });
+    }
+    try {
+      const cleanB64 = dataBase64.includes(',') ? dataBase64.split(',').pop() : dataBase64;
+      const buf = Buffer.from(cleanB64, 'base64');
+      if (buf.length > 12 * 1024 * 1024) {
+        return res.status(413).json({ ok: false, error: 'File exceeds 12 MB limit' });
+      }
+      if (!room.sharedFiles) room.sharedFiles = new Map();
+      if (room.sharedFiles.size >= 25) {
+        const firstKey = room.sharedFiles.keys().next().value;
+        room.sharedFiles.delete(firstKey);
+      }
+      const id = `f_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const entry = {
+        id,
+        name: String(name).slice(0, 140),
+        mime: String(mime || 'application/octet-stream').slice(0, 120),
+        size: buf.length,
+        senderName: String(senderName || 'Class').slice(0, 40),
+        senderRole: senderRole || 'student',
+        uploadedAt: Date.now(),
+        buffer: buf,
+      };
+      room.sharedFiles.set(id, entry);
+      const meta = {
+        id: entry.id,
+        name: entry.name,
+        mime: entry.mime,
+        size: entry.size,
+        senderName: entry.senderName,
+        senderRole: entry.senderRole,
+        uploadedAt: entry.uploadedAt,
+        url: `/api/files/${code}/${id}`,
+      };
+      io.to(code).emit('room:file-shared', meta);
+      return res.json({ ok: true, file: meta });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get('/api/files/:code/:fileId', (req, res) => {
+    const code = sanitizeCode(req.params.code);
+    const room = rooms.get(code);
+    const entry = room?.sharedFiles?.get(req.params.fileId);
+    if (!entry) return res.status(404).send('File not found');
+    res.setHeader('Content-Type', entry.mime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(entry.name)}"`);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.send(entry.buffer);
+  });
+
   const server = http.createServer(app);
   const io = new Server(server, {
     cors: { origin: '*', methods: ['GET', 'POST'] },
-    maxHttpBufferSize: 5e6,
+    maxHttpBufferSize: 16e6,
   });
 
   function canDrawOnBoard(participant, boardId) {
@@ -269,6 +328,8 @@ function createClassroomServer(options = {}) {
             ],
           ]),
           messages: [],
+          sharedFiles: new Map(),
+          activePdf: null,
           cleanupTimer: null,
         };
 
@@ -299,6 +360,8 @@ function createClassroomServer(options = {}) {
             boards: serializeBoardsMeta(room),
             spotlightBoardId: room.spotlightBoardId,
             messages: room.messages,
+            files: Array.from(room.sharedFiles?.values() || []).map(({ buffer, ...m }) => ({ ...m, url: `/api/files/${room.code}/${m.id}` })),
+            activePdf: room.activePdf || null,
           });
         }
       } catch (err) {
@@ -384,6 +447,8 @@ function createClassroomServer(options = {}) {
             boards: serializeBoardsMeta(room),
             spotlightBoardId: room.spotlightBoardId,
             messages: room.messages,
+            files: Array.from(room.sharedFiles?.values() || []).map(({ buffer, ...m }) => ({ ...m, url: `/api/files/${room.code}/${m.id}` })),
+            activePdf: room.activePdf || null,
           });
         }
       } catch (err) {
@@ -438,6 +503,7 @@ function createClassroomServer(options = {}) {
         color: stroke.color || '#1e293b',
         width: Number(stroke.width || 3),
         points: stroke.points.slice(0, 4000),
+        imageDataUrl: typeof stroke.imageDataUrl === 'string' && stroke.imageDataUrl.length < 3000000 ? stroke.imageDataUrl : undefined,
         text: stroke.text ? String(stroke.text).slice(0, 500) : undefined,
         fontSize: stroke.fontSize ? Number(stroke.fontSize) : undefined,
         fontFamily: stroke.fontFamily ? String(stroke.fontFamily) : undefined,
@@ -544,7 +610,24 @@ function createClassroomServer(options = {}) {
       io.to(room.code).emit('board:reaction', {
         senderName: participant.name,
         kind: payload.kind || 'heart',
+        emoji: payload.emoji || '❤️',
       });
+    });
+
+    socket.on('pdf:sync', (payload = {}) => {
+      const { room, participant } = getContext();
+      if (!room || !participant) return;
+      room.activePdf = payload.open === false
+        ? null
+        : {
+            fileId: payload.fileId || null,
+            fileName: payload.fileName || 'Document.pdf',
+            fileUrl: payload.fileUrl || null,
+            page: Math.max(1, Number(payload.page || 1)),
+            open: true,
+            sharedBy: payload.sharedBy || participant.name,
+          };
+      io.to(room.code).emit('pdf:sync', room.activePdf);
     });
 
     socket.on('board:replace-strokes', (payload = {}) => {
@@ -702,7 +785,7 @@ function createClassroomServer(options = {}) {
     socket.on('media:screen-frame', (payload = {}) => {
       const { room, participant } = getContext();
       if (!room || !participant || !payload.frame) return;
-      if (typeof payload.frame !== 'string' || payload.frame.length > 700000) return;
+      if (typeof payload.frame !== 'string' || payload.frame.length > 1600000) return;
       socket.to(room.code).emit('media:screen-frame', {
         fromSocketId: socket.id,
         fromName: participant.name,

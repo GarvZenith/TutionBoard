@@ -9,6 +9,7 @@ const CLOUD_SERVER_URL = 'https://server-production-deed11e6.up.railway.app';
 
 let mainWindow = null;
 let speechProc = null;
+let pendingDisplaySource = { id: null, withAudio: false };
 let hostedServer = null;
 let hostedInfo = null;
 let localUiBridge = null;
@@ -92,7 +93,16 @@ app.whenReady().then(() => {
     try {
       const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
       if (sources.length > 0) {
-        callback({ video: sources[0] });
+        const picked = pendingDisplaySource.id
+          ? sources.find((s) => s.id === pendingDisplaySource.id) || sources[0]
+          : sources[0];
+        const useAudio = Boolean(pendingDisplaySource.withAudio);
+        pendingDisplaySource = { id: null, withAudio: false };
+        if (useAudio) {
+          callback({ video: picked, audio: 'loopback' });
+        } else {
+          callback({ video: picked });
+        }
       } else {
         callback({});
       }
@@ -203,6 +213,33 @@ ipcMain.handle('speech:start', async () => {
   } catch (err) {
     return { ok: false, error: err.message };
   }
+});
+
+ipcMain.handle('screen:sources', async () => {
+  try {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'],
+      thumbnailSize: { width: 320, height: 180 },
+      fetchWindowIcons: true,
+    });
+    return sources.map((s) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.id.startsWith('screen:') ? 'screen' : 'window',
+      thumbnail: s.thumbnail ? s.thumbnail.toDataURL() : '',
+      appIcon: s.appIcon ? s.appIcon.toDataURL() : '',
+    }));
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('screen:select', async (event, payload = {}) => {
+  pendingDisplaySource = {
+    id: payload.id || null,
+    withAudio: Boolean(payload.withAudio),
+  };
+  return { ok: true };
 });
 
 ipcMain.handle('speech:stop', async () => {

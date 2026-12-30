@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingFileChooserCallback: android.webkit.ValueCallback<Array<android.net.Uri>>? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var sttActive = false
@@ -64,6 +65,25 @@ class MainActivity : AppCompatActivity() {
             if (resources.isNotEmpty()) req.grant(resources.toTypedArray()) else req.deny()
             pendingWebPermissionRequest = null
         }
+    }
+
+    private val filePickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingFileChooserCallback
+        pendingFileChooserCallback = null
+        if (cb == null) return@registerForActivityResult
+        var uris: Array<android.net.Uri>? = null
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val data = result.data!!
+            val clip = data.clipData
+            if (clip != null && clip.itemCount > 0) {
+                uris = Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+            } else if (data.data != null) {
+                uris = arrayOf(data.data!!)
+            }
+        }
+        cb.onReceiveValue(uris)
     }
 
     private val screenShareLauncher = registerForActivityResult(
@@ -159,7 +179,12 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                return assetLoader.shouldInterceptRequest(request.url)
+                val resp = assetLoader.shouldInterceptRequest(request.url)
+                val p = request.url.path ?: ""
+                if (resp != null && (p.endsWith(".mjs") || p.endsWith(".js"))) {
+                    resp.mimeType = "application/javascript"
+                }
+                return resp
             }
         }
 
@@ -183,6 +208,30 @@ class MainActivity : AppCompatActivity() {
                         pendingWebPermissionRequest = request
                         permissionLauncher.launch(needed.toTypedArray())
                     }
+                }
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: android.webkit.ValueCallback<Array<android.net.Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                pendingFileChooserCallback?.onReceiveValue(null)
+                pendingFileChooserCallback = filePathCallback
+                return try {
+                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    if (fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    filePickerLauncher.launch(intent)
+                    true
+                } catch (_: Throwable) {
+                    pendingFileChooserCallback?.onReceiveValue(null)
+                    pendingFileChooserCallback = null
+                    false
                 }
             }
         }

@@ -1,6 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Send, Check, PenTool, VolumeX, Volume2, RotateCcw } from 'lucide-react';
+import {
+  X, Send, Check, PenTool, VolumeX, Volume2, RotateCcw,
+  Maximize2, Minimize2, Monitor, AppWindow, Volume, UploadCloud,
+  FileText, Image as ImageIcon, Film, Download, ImagePlus,
+} from 'lucide-react';
 import { DEFAULT_CLOUD_URL } from '../utils/canvasEngine';
 
 export function TextEntryModal({ open, mode, onConfirm, onClose }) {
@@ -140,6 +144,12 @@ export function ExpandedMediaModal({
   onClose,
 }) {
   const videoRef = useRef(null);
+  const boxRef = useRef(null);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    setFullscreen(false);
+  }, [media]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -156,6 +166,18 @@ export function ExpandedMediaModal({
     }
   }, [media, localStream, remoteStreams, localScreenStream, screenShareInfo]);
 
+  const toggleFullscreen = async () => {
+    const next = !fullscreen;
+    setFullscreen(next);
+    try {
+      if (next && boxRef.current?.requestFullscreen) {
+        await boxRef.current.requestFullscreen();
+      } else if (!next && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+    } catch {}
+  };
+
   if (!media) return null;
 
   const isScreen = media.type === 'screen';
@@ -170,9 +192,10 @@ export function ExpandedMediaModal({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <motion.div
+        ref={boxRef}
         initial={{ opacity: 0, scale: 0.94 }}
         animate={{ opacity: 1, scale: 1 }}
-        className="modal-box expand-modal"
+        className={`modal-box expand-modal ${fullscreen ? 'is-fullscreen' : ''}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
@@ -181,7 +204,18 @@ export function ExpandedMediaModal({
               ? `${screenShareInfo?.senderName || 'Screen Share'} — Live View`
               : p?.name || 'Participant'}
           </h3>
-          <button type="button" className="icon-close" onClick={onClose}><X size={16} /></button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="tb-pill-btn"
+              onClick={toggleFullscreen}
+              title={fullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+            >
+              {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+              <span>{fullscreen ? 'Exit Fullscreen' : 'Full Screen'}</span>
+            </button>
+            <button type="button" className="icon-close" onClick={onClose}><X size={16} /></button>
+          </div>
         </div>
         <div className="expand-stage">
           {hasVideo ? (
@@ -197,8 +231,108 @@ export function ExpandedMediaModal({
   );
 }
 
+export function ScreenPickerModal({ open, sources, onConfirm, onClose }) {
+  const [tab, setTab] = useState('window'); // 'window' | 'screen'
+  const [selectedId, setSelectedId] = useState(null);
+  const [withAudio, setWithAudio] = useState(false);
+
+  const list = (sources || []).filter((s) => s.kind === tab);
+
+  useEffect(() => {
+    if (open) {
+      const firstWin = (sources || []).find((s) => s.kind === 'window');
+      const firstScr = (sources || []).find((s) => s.kind === 'screen');
+      if (firstWin) {
+        setTab('window');
+        setSelectedId(firstWin.id);
+      } else if (firstScr) {
+        setTab('screen');
+        setSelectedId(firstScr.id);
+      }
+    }
+  }, [open, sources]);
+
+  useEffect(() => {
+    const firstInTab = (sources || []).find((s) => s.kind === tab);
+    if (firstInTab && !list.some((s) => s.id === selectedId)) {
+      setSelectedId(firstInTab.id);
+    }
+  }, [tab]);
+
+  if (!open) return null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-box screen-picker-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h3>Choose what to share</h3>
+          <button type="button" className="icon-close" onClick={onClose}><X size={16} /></button>
+        </div>
+
+        <div className="picker-tabs">
+          <button
+            type="button"
+            className={tab === 'window' ? 'active' : ''}
+            onClick={() => setTab('window')}
+          >
+            <AppWindow size={14} /> Window
+          </button>
+          <button
+            type="button"
+            className={tab === 'screen' ? 'active' : ''}
+            onClick={() => setTab('screen')}
+          >
+            <Monitor size={14} /> Entire Screen
+          </button>
+        </div>
+
+        <div className="picker-grid">
+          {list.map((src) => (
+            <button
+              key={src.id}
+              type="button"
+              className={`picker-item ${selectedId === src.id ? 'active' : ''}`}
+              onClick={() => setSelectedId(src.id)}
+            >
+              {src.thumbnail ? (
+                <img src={src.thumbnail} alt={src.name} className="picker-thumb" />
+              ) : (
+                <div className="picker-thumb empty" />
+              )}
+              <span className="picker-name">{src.name}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="picker-footer">
+          <label className="audio-share-toggle">
+            <input
+              type="checkbox"
+              checked={withAudio}
+              onChange={(e) => setWithAudio(e.target.checked)}
+            />
+            <Volume size={14} />
+            <span>Share system audio</span>
+          </label>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="btn-ghost" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn-primary-sm"
+              disabled={!selectedId}
+              onClick={() => onConfirm(selectedId, withAudio)}
+            >
+              Share
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function SideDrawer({
-  tab, // 'people' | 'chat' | null
+  tab, // 'people' | 'chat' | 'files' | null
   onClose,
   onSwitchTab,
   participants,
@@ -207,15 +341,28 @@ export function SideDrawer({
   onTeacherMute,
   messages,
   onSendChat,
+  files,
+  serverUrl,
+  onUploadFiles,
+  onOpenPdfFile,
+  onImportImageUrlToCanvas,
 }) {
   const [chatText, setChatText] = useState('');
   const listRef = useRef(null);
+  const filePickRef = useRef(null);
 
   useEffect(() => {
     if (tab === 'chat' && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
   }, [tab, messages]);
+
+  const formatSize = (bytes) => {
+    if (!bytes) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
 
   return (
     <AnimatePresence>
@@ -237,6 +384,13 @@ export function SideDrawer({
                   onClick={() => onSwitchTab('people')}
                 >
                   People ({participants.length})
+                </button>
+                <button
+                  type="button"
+                  className={tab === 'files' ? 'active' : ''}
+                  onClick={() => onSwitchTab('files')}
+                >
+                  Files ({files?.length || 0})
                 </button>
                 <button
                   type="button"
@@ -284,6 +438,74 @@ export function SideDrawer({
                     ) : null}
                   </div>
                 ))}
+              </div>
+            ) : tab === 'files' ? (
+              <div className="drawer-body files-drawer">
+                <div className="file-upload-box" onClick={() => filePickRef.current?.click()}>
+                  <UploadCloud size={20} />
+                  <div>
+                    <strong>Upload / Share File or PDF</strong>
+                    <div className="upload-sub">Tap to browse or drag &amp; drop anywhere (up to 12 MB)</div>
+                  </div>
+                  <input
+                    ref={filePickRef}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      if (e.target.files?.length) onUploadFiles(Array.from(e.target.files));
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                <div className="shared-files-list">
+                  {(!files || files.length === 0) ? (
+                    <div className="empty-files-msg">No files shared yet. Drop a PDF, photo, document, or video anywhere!</div>
+                  ) : null}
+                  {(files || []).map((f) => {
+                    const fullUrl = f.url?.startsWith('http') ? f.url : `${serverUrl}${f.url}`;
+                    const isPdf = f.mime?.includes('pdf') || f.name?.toLowerCase().endsWith('.pdf');
+                    const isImg = f.mime?.startsWith('image/');
+                    const isMedia = f.mime?.startsWith('video/') || f.mime?.startsWith('audio/');
+                    return (
+                      <div key={f.id} className="shared-file-row">
+                        <div className="file-icon-pill">
+                          {isPdf ? <FileText size={16} /> : isImg ? <ImageIcon size={16} /> : isMedia ? <Film size={16} /> : <UploadCloud size={16} />}
+                        </div>
+                        <div className="file-meta-col">
+                          <div className="file-title">{f.name}</div>
+                          <div className="file-sub">{formatSize(f.size)} • {f.senderName}</div>
+                        </div>
+                        <div className="file-actions-col">
+                          {isPdf ? (
+                            <button
+                              type="button"
+                              className="mini-chip-btn on"
+                              onClick={() => onOpenPdfFile({ ...f, fullUrl })}
+                              title="Open Shared PDF Viewer"
+                            >
+                              Open
+                            </button>
+                          ) : null}
+                          {isImg ? (
+                            <button
+                              type="button"
+                              className="mini-chip-btn on"
+                              onClick={() => onImportImageUrlToCanvas(fullUrl, f.name)}
+                              title="Place Image on Whiteboard"
+                            >
+                              <ImagePlus size={13} />
+                            </button>
+                          ) : null}
+                          <a href={fullUrl} download={f.name} target="_blank" rel="noreferrer" className="mini-chip-btn" title="Download">
+                            <Download size={13} />
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
               <div className="drawer-chat-wrap">

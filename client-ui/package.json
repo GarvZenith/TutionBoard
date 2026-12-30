@@ -16,6 +16,7 @@
     "liquid-gooey": "^0.2.2",
     "lucide-react": "^1.97.0",
     "metal-fx": "^2.0.11",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "socket.io-client": "^4.8.4",

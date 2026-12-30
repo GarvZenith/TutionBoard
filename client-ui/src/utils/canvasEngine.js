@@ -247,6 +247,29 @@ function wrapTextLines(ctx, text, maxWidth) {
   return lines;
 }
 
+const imageElementCache = new Map();
+
+export function preloadStrokeImages(strokes, canvas, onReady) {
+  let pending = false;
+  for (const s of strokes || []) {
+    if (s.kind === 'image' && s.imageDataUrl && !imageElementCache.has(s.imageDataUrl)) {
+      const img = new Image();
+      img.onload = () => {
+        if (canvas) boardBitmapCache.delete(canvas);
+        onReady?.();
+      };
+      img.src = s.imageDataUrl;
+      imageElementCache.set(s.imageDataUrl, img);
+      pending = true;
+    }
+  }
+  return pending;
+}
+
+export function invalidateBoardCache(canvas) {
+  if (canvas) boardBitmapCache.delete(canvas);
+}
+
 export function drawStrokeItem(ctx, w, h, item, template, theme, zoom = 1) {
   const pts = item.points;
   if (!pts || pts.length === 0) return;
@@ -260,6 +283,24 @@ export function drawStrokeItem(ctx, w, h, item, template, theme, zoom = 1) {
   ctx.globalAlpha = Math.max(0.08, Math.min(1, alpha));
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
+
+  if (kind === 'image' && item.imageDataUrl && pts.length >= 2) {
+    let img = imageElementCache.get(item.imageDataUrl);
+    if (!img) {
+      img = new Image();
+      img.src = item.imageDataUrl;
+      imageElementCache.set(item.imageDataUrl, img);
+    }
+    if (img.complete && img.naturalWidth > 0) {
+      const x1 = Math.min(pts[0][0], pts[pts.length - 1][0]) * w;
+      const y1 = Math.min(pts[0][1], pts[pts.length - 1][1]) * h;
+      const bw = Math.max(24, Math.abs(pts[pts.length - 1][0] - pts[0][0]) * w);
+      const bh = Math.max(24, Math.abs(pts[pts.length - 1][1] - pts[0][1]) * h);
+      ctx.drawImage(img, x1, y1, bw, bh);
+    }
+    ctx.restore();
+    return;
+  }
 
   if (kind === 'fill_bg' && item.fill) {
     ctx.fillStyle = item.fill;

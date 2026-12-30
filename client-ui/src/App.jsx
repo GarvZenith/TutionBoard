@@ -7,10 +7,12 @@ import { TopPaintDock, LeftPaintDock } from './components/PaintDocks';
 import { BoardOverlay } from './components/BoardOverlay';
 import { VideoSidebar } from './components/VideoSidebar';
 import { BottomDock } from './components/BottomDock';
+import { PdfViewerModal } from './components/PdfViewerModal';
 import {
   TextEntryModal,
   SettingsModal,
   ExpandedMediaModal,
+  ScreenPickerModal,
   SideDrawer,
 } from './components/DrawersAndModals';
 import {
@@ -19,6 +21,7 @@ import {
   SHAPE_KINDS,
   detectDefaultServerUrl,
   renderCanvasBoard,
+  preloadStrokeImages,
   detectSimpleShape,
   isHorizontalBarStroke,
   groupStrokesByRow,
@@ -122,11 +125,18 @@ export default function App() {
   const [drawerTab, setDrawerTab] = useState(null);
   const [messages, setMessages] = useState([]);
   const [unreadChat, setUnreadChat] = useState(0);
+  const [sharedFiles, setSharedFiles] = useState([]);
+  const [activePdf, setActivePdf] = useState(null);
+  const [screenPicker, setScreenPicker] = useState({ open: false, sources: [] });
+  const [dragOverClass, setDragOverClass] = useState(false);
   const [textModal, setTextModal] = useState({ open: false, mode: 'text', anchor: [0.5, 0.5], boardId: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [expandedMedia, setExpandedMedia] = useState(null);
   const [toastMsg, setToastMsg] = useState('');
   const [hearts, setHearts] = useState([]);
+
+  const openFileInputRef = useRef(null);
+  const importImgInputRef = useRef(null);
 
   // High-frequency refs
   const socketRef = useRef(null);
@@ -559,6 +569,7 @@ export default function App() {
     const s = stateRef.current;
     const tBoard = ensureBoard('teacher');
     if (teacherCanvasRef.current && (boardId === 'teacher' || !boardId)) {
+      preloadStrokeImages(tBoard.strokes, teacherCanvasRef.current, () => renderBoardNow('teacher'));
       renderCanvasBoard(
         teacherCanvasRef.current,
         tBoard.strokes,
@@ -571,6 +582,7 @@ export default function App() {
     const sId = getStudentBoardId();
     const sBoard = ensureBoard(sId);
     if (studentCanvasRef.current && (boardId === sId || !boardId)) {
+      preloadStrokeImages(sBoard.strokes, studentCanvasRef.current, () => renderBoardNow(sId));
       renderCanvasBoard(
         studentCanvasRef.current,
         sBoard.strokes,
@@ -597,11 +609,11 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, [renderBoth]);
 
-  // Spawn floating liquid heart
-  const spawnHeart = useCallback((senderName) => {
+  // Spawn floating reaction emoji
+  const spawnHeart = useCallback((senderName, emoji = '❤️') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const offsetX = Math.round((Math.random() - 0.5) * 90);
-    setHearts((prev) => [...prev, { id, senderName: senderName || 'Class', offsetX }]);
+    setHearts((prev) => [...prev, { id, senderName: senderName || 'Class', emoji, offsetX }]);
     setTimeout(() => {
       setHearts((prev) => prev.filter((h) => h.id !== id));
     }, 2000);
@@ -956,8 +968,29 @@ export default function App() {
       renderBoardNow(boardId);
     });
 
-    sock.on('board:reaction', ({ senderName }) => {
-      spawnHeart(senderName);
+    sock.on('board:reaction', ({ senderName, emoji }) => {
+      spawnHeart(senderName, emoji || '❤️');
+    });
+
+    sock.on('room:file-shared', (fileMeta) => {
+      if (!fileMeta) return;
+      setSharedFiles((prev) => [fileMeta, ...prev.filter((f) => f.id !== fileMeta.id)].slice(0, 25));
+      showToast(`Shared: ${fileMeta.name}`);
+    });
+
+    sock.on('pdf:sync', (pdf) => {
+      if (!pdf || !pdf.open) {
+        setActivePdf(null);
+        return;
+      }
+      const fullUrl = pdf.fileUrl?.startsWith('http') ? pdf.fileUrl : `${url}${pdf.fileUrl}`;
+      setActivePdf({
+        fileId: pdf.fileId,
+        fileName: pdf.fileName,
+        url: fullUrl,
+        page: pdf.page || 1,
+        sharedBy: pdf.sharedBy,
+      });
     });
 
     sock.on('chat:message', (msg) => {
@@ -1057,6 +1090,13 @@ export default function App() {
     setSpotlightBoardId(res.spotlightBoardId || null);
     setParticipants(res.participants || []);
     setMessages(res.messages || []);
+    setSharedFiles(res.files || []);
+    if (res.activePdf?.open && res.activePdf?.fileUrl) {
+      const u = res.activePdf.fileUrl.startsWith('http') ? res.activePdf.fileUrl : `${stateRef.current.serverUrl}${res.activePdf.fileUrl}`;
+      setActivePdf({ ...res.activePdf, url: u });
+    } else {
+      setActivePdf(null);
+    }
 
     boardsRef.current = {};
     const boardsList = Array.isArray(res.boards)
@@ -1336,6 +1376,47 @@ export default function App() {
     }
   };
 
+  const startDisplayCapture = async (withAudio = false) => {
+    try {
+      const sStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: withAudio });
+      localScreenStreamRef.current = sStream;
+      setLocalScreenStreamState(sStream);
+      setScreenSharing(true);
+      socketRef.current?.emit('media:state', { screenSharing: true });
+      setScreenShareInfo({ active: true, isLocal: true, senderName: userName, frameUrl: '' });
+
+      const vid = document.createElement('video');
+      vid.srcObject = sStream;
+      vid.muted = true;
+      await vid.play().catch(() => {});
+
+      const sc = document.createElement('canvas');
+      sc.width = 1280;
+      sc.height = 720;
+      const sctx = sc.getContext('2d');
+
+      clearInterval(screenRelayTimerRef.current);
+      screenRelayTimerRef.current = setInterval(() => {
+        if (!vid.videoWidth || !socketRef.current) return;
+        const aspect = vid.videoHeight / vid.videoWidth;
+        sc.height = Math.max(360, Math.round(1280 * aspect));
+        sctx.drawImage(vid, 0, 0, sc.width, sc.height);
+        socketRef.current.emit('media:screen-frame', {
+          frame: sc.toDataURL('image/jpeg', 0.8),
+        });
+      }, 380);
+
+      sStream.getVideoTracks()[0].onended = () => {
+        clearInterval(screenRelayTimerRef.current);
+        setScreenSharing(false);
+        setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+        socketRef.current?.emit('media:state', { screenSharing: false });
+      };
+    } catch {
+      showToast('Screen share cancelled');
+    }
+  };
+
   const toggleScreenShare = async () => {
     if (screenSharing) {
       if (window.NativeBridge?.stopScreenShare) window.NativeBridge.stopScreenShare();
@@ -1349,9 +1430,19 @@ export default function App() {
       return;
     }
 
+    // Android APK uses native Android MediaProjection chooser (user preferred)
     if (window.NativeBridge?.startScreenShare) {
       window.NativeBridge.startScreenShare();
       return;
+    }
+
+    // Windows EXE opens Window / Entire Screen picker before capturing
+    if (window.WindowsApp?.getScreenSources) {
+      const sources = await window.WindowsApp.getScreenSources();
+      if (sources && sources.length > 0) {
+        setScreenPicker({ open: true, sources });
+        return;
+      }
     }
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -1359,44 +1450,7 @@ export default function App() {
       return;
     }
 
-    try {
-      const sStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      localScreenStreamRef.current = sStream;
-      setLocalScreenStreamState(sStream);
-      setScreenSharing(true);
-      socketRef.current?.emit('media:state', { screenSharing: true });
-      setScreenShareInfo({ active: true, isLocal: true, senderName: userName, frameUrl: '' });
-
-      const vid = document.createElement('video');
-      vid.srcObject = sStream;
-      vid.muted = true;
-      await vid.play().catch(() => {});
-
-      const sc = document.createElement('canvas');
-      sc.width = 720;
-      sc.height = 420;
-      const sctx = sc.getContext('2d');
-
-      clearInterval(screenRelayTimerRef.current);
-      screenRelayTimerRef.current = setInterval(() => {
-        if (!vid.videoWidth || !socketRef.current) return;
-        const aspect = vid.videoHeight / vid.videoWidth;
-        sc.height = Math.max(200, Math.round(720 * aspect));
-        sctx.drawImage(vid, 0, 0, sc.width, sc.height);
-        socketRef.current.emit('media:screen-frame', {
-          frame: sc.toDataURL('image/jpeg', 0.65),
-        });
-      }, 450);
-
-      sStream.getVideoTracks()[0].onended = () => {
-        clearInterval(screenRelayTimerRef.current);
-        setScreenSharing(false);
-        setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
-        socketRef.current?.emit('media:state', { screenSharing: false });
-      };
-    } catch {
-      showToast('Screen share cancelled');
-    }
+    await startDisplayCapture(false);
   };
 
   const toggleStt = async () => {
@@ -1542,6 +1596,111 @@ export default function App() {
     a.download = `TutionBoard-${boardId}-${Date.now()}.json`;
     a.href = URL.createObjectURL(blob);
     a.click();
+  };
+
+  // File Sharing, PDF Sync, and Import Image to Canvas
+  const stampImageDataUrlToBoard = useCallback((dataUrl) => {
+    const boardId = getActiveBoardId();
+    if (!canDrawOn(boardId)) {
+      showToast('Teacher board is locked');
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      const ar = img.naturalWidth / Math.max(1, img.naturalHeight);
+      const boxW = Math.min(0.64, Math.max(0.28, 0.44 * ar));
+      const boxH = Math.min(0.76, boxW / Math.max(0.3, ar));
+      const x1 = 0.08;
+      const y1 = 0.08;
+      const stroke = {
+        id: `${clientIdRef.current}-img-${Date.now()}`,
+        kind: 'image',
+        tool: 'image',
+        color: '#000000',
+        opacity: 1,
+        width: 2,
+        points: [[x1, y1], [x1 + boxW, y1 + boxH]],
+        imageDataUrl: dataUrl,
+        authorClientId: clientIdRef.current,
+        createdAt: Date.now(),
+      };
+      ensureBoard(boardId).strokes.push(stroke);
+      renderBoardNow(boardId);
+      socketRef.current?.emit('board:stroke-commit', { boardId, stroke });
+      showToast('Image added to board');
+    };
+    img.src = dataUrl;
+  }, [getActiveBoardId, ensureBoard, renderBoardNow, showToast]);
+
+  const uploadAndShareFiles = useCallback(async (fileList, autoOpenPdf = true) => {
+    if (!fileList || !fileList.length || !stateRef.current.roomCode) return;
+    const base = stateRef.current.serverUrl || DEFAULT_CLOUD_URL;
+
+    for (const file of fileList) {
+      if (file.size > 11.5 * 1024 * 1024) {
+        showToast(`${file.name} is over 11.5 MB limit`);
+        continue;
+      }
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+
+        const resp = await fetch(`${base}/api/rooms/${stateRef.current.roomCode}/files`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            dataBase64: dataUrl,
+            senderName: stateRef.current.userName,
+            senderRole: stateRef.current.role,
+          }),
+        });
+        const res = await resp.json();
+        if (res?.ok && res.file) {
+          const f = res.file;
+          const fullUrl = f.url.startsWith('http') ? f.url : `${base}${f.url}`;
+          if (autoOpenPdf && (f.mime?.includes('pdf') || f.name.toLowerCase().endsWith('.pdf'))) {
+            socketRef.current?.emit('pdf:sync', {
+              fileId: f.id,
+              fileName: f.name,
+              fileUrl: f.url,
+              page: 1,
+              open: true,
+              sharedBy: stateRef.current.userName,
+            });
+            setActivePdf({ fileId: f.id, fileName: f.name, url: fullUrl, page: 1, sharedBy: stateRef.current.userName });
+          } else {
+            showToast(`Shared ${f.name}`);
+          }
+        }
+      } catch {
+        showToast(`Failed to share ${file.name}`);
+      }
+    }
+  }, [showToast]);
+
+  const handleImportLocalImageFile = (file) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 960;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * scale);
+        c.height = Math.round(img.naturalHeight * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        stampImageDataUrlToBoard(c.toDataURL('image/jpeg', 0.85));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
   };
 
   const triggerNewLine = () => {
@@ -1941,7 +2100,66 @@ export default function App() {
   }
 
   return (
-    <div className="classroom-shell">
+    <div
+      className="classroom-shell"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes('Files')) {
+          e.preventDefault();
+          if (!dragOverClass) setDragOverClass(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget)) {
+          setDragOverClass(false);
+        }
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOverClass(false);
+        const dropped = Array.from(e.dataTransfer?.files || []);
+        if (!dropped.length) return;
+        const imgs = dropped.filter((f) => f.type.startsWith('image/'));
+        const others = dropped.filter((f) => !f.type.startsWith('image/'));
+        if (imgs.length) {
+          imgs.forEach(handleImportLocalImageFile);
+          uploadAndShareFiles(imgs, false);
+        }
+        if (others.length) {
+          uploadAndShareFiles(others, true);
+        }
+      }}
+    >
+      {dragOverClass ? (
+        <div className="drag-drop-overlay">
+          <div className="drag-drop-card">
+            <h3>Drop Files to Share with Class</h3>
+            <p>PDFs open live for everyone • Images stamp to board • Documents &amp; Media go to Shared Files</p>
+          </div>
+        </div>
+      ) : null}
+
+      <input
+        ref={openFileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) uploadAndShareFiles(Array.from(e.target.files), true);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={importImgInputRef}
+        type="file"
+        accept="image/*"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleImportLocalImageFile(f);
+          e.target.value = '';
+        }}
+      />
+
       <video
         ref={localRelayVideoRef}
         muted
@@ -1989,6 +2207,12 @@ export default function App() {
         onClear={performClear}
         onSavePng={saveBoardPng}
         onExportJson={exportBoardJson}
+        onNewBoard={performClear}
+        onOpenPdfOrFile={() => openFileInputRef.current?.click()}
+        onImportImageToCanvas={() => importImgInputRef.current?.click()}
+        onPrintBoard={() => window.print()}
+        onOpenFiles={() => setDrawerTab('files')}
+        sharedFileCount={sharedFiles.length}
         onCopyCode={() => {
           navigator.clipboard?.writeText(roomCode);
           showToast(`Copied Class Code ${roomCode}`);
@@ -2181,14 +2405,16 @@ export default function App() {
             }}
             role={role}
             onOpenPeople={() => setDrawerTab('people')}
+            onOpenFiles={() => setDrawerTab('files')}
+            sharedFileCount={sharedFiles.length}
             onOpenChat={() => {
               setUnreadChat(0);
               setDrawerTab('chat');
             }}
             unreadChat={unreadChat}
-            onSendHeart={() => {
-              spawnHeart(userName);
-              socketRef.current?.emit('board:reaction', { senderName: userName });
+            onSendReaction={(emoji) => {
+              spawnHeart(userName, emoji);
+              socketRef.current?.emit('board:reaction', { senderName: userName, emoji });
             }}
             hearts={hearts}
             activeCaption={activeCaption}
@@ -2267,6 +2493,45 @@ export default function App() {
         }}
       />
 
+      <ScreenPickerModal
+        open={screenPicker.open}
+        sources={screenPicker.sources}
+        onClose={() => setScreenPicker({ open: false, sources: [] })}
+        onConfirm={async (sourceId, withAudio) => {
+          setScreenPicker({ open: false, sources: [] });
+          if (window.WindowsApp?.selectScreenSource) {
+            await window.WindowsApp.selectScreenSource(sourceId, withAudio);
+          }
+          await startDisplayCapture(withAudio);
+        }}
+      />
+
+      <PdfViewerModal
+        pdfState={activePdf}
+        onClose={() => {
+          setActivePdf(null);
+          socketRef.current?.emit('pdf:sync', { open: false });
+        }}
+        onPageChange={(nextPage) => {
+          if (!activePdf) return;
+          const updated = { ...activePdf, page: nextPage };
+          setActivePdf(updated);
+          socketRef.current?.emit('pdf:sync', {
+            fileId: updated.fileId,
+            fileName: updated.fileName,
+            fileUrl: updated.url,
+            page: nextPage,
+            open: true,
+            sharedBy: userName,
+          });
+        }}
+        onStampPageToBoard={(dataUrl) => {
+          stampImageDataUrlToBoard(dataUrl);
+          setActivePdf(null);
+          socketRef.current?.emit('pdf:sync', { open: false });
+        }}
+      />
+
       <ExpandedMediaModal
         media={expandedMedia}
         localStream={localStreamState}
@@ -2298,6 +2563,22 @@ export default function App() {
         onSendChat={(text) => {
           socketRef.current?.emit('chat:send', { senderName: userName, text });
         }}
+        files={sharedFiles}
+        serverUrl={serverUrl}
+        onUploadFiles={(fl) => uploadAndShareFiles(fl, true)}
+        onOpenPdfFile={(f) => {
+          const pdfObj = {
+            fileId: f.id,
+            fileName: f.name,
+            fileUrl: f.fullUrl,
+            page: 1,
+            open: true,
+            sharedBy: userName,
+          };
+          setActivePdf({ ...pdfObj, url: f.fullUrl });
+          socketRef.current?.emit('pdf:sync', pdfObj);
+        }}
+        onImportImageUrlToCanvas={(url) => stampImageDataUrlToBoard(url)}
       />
     </div>
   );

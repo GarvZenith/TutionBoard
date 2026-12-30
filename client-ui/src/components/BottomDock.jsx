@@ -4,8 +4,10 @@ import { VoiceBeam } from 'voice-glow';
 import { Liquid } from 'liquid-gooey';
 import {
   Mic, MicOff, Camera, CameraOff, SwitchCamera, MonitorUp,
-  PhoneOff, Speech, Captions, Hand, Users, MessageSquare, Heart,
+  PhoneOff, Speech, Captions, Hand, Users, MessageSquare, Heart, ChevronUp, FolderUp,
 } from 'lucide-react';
+
+const REACTION_EMOJIS = ['❤️', '👍', '👏', '🎉', '🔥', '💡', '✅', '❓'];
 
 export const BottomDock = memo(function BottomDock({
   micOn,
@@ -27,14 +29,17 @@ export const BottomDock = memo(function BottomDock({
   role,
   onOpenPeople,
   onOpenChat,
+  onOpenFiles,
+  sharedFileCount,
   unreadChat,
-  onSendHeart,
+  onSendReaction,
   hearts,
   activeCaption,
   localStream,
   theme,
 }) {
   const [holdProgress, setHoldProgress] = useState(0);
+  const [emojiMenuOpen, setEmojiMenuOpen] = useState(false);
   const holdTimerRef = useRef(null);
   const holdStartRef = useRef(0);
 
@@ -85,7 +90,7 @@ export const BottomDock = memo(function BottomDock({
               transition={{ duration: 1.9, ease: 'easeOut' }}
               className="floating-heart-item"
             >
-              <span className="heart-emoji">❤️</span>
+              <span className="heart-emoji">{h.emoji || '❤️'}</span>
               <span className="heart-sender">{h.senderName}</span>
             </motion.div>
           ))}
@@ -258,6 +263,17 @@ export const BottomDock = memo(function BottomDock({
             type="button"
             whileTap={{ scale: 0.9 }}
             className="dock-av-btn"
+            onClick={onOpenFiles}
+            title="Shared Files & PDFs"
+          >
+            <FolderUp size={16} />
+            {sharedFileCount > 0 ? <span className="file-badge">{sharedFileCount}</span> : null}
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.9 }}
+            className="dock-av-btn"
             onClick={onOpenChat}
             title="Class Chat"
           >
@@ -265,18 +281,54 @@ export const BottomDock = memo(function BottomDock({
             {unreadChat > 0 ? <span className="chat-badge">{unreadChat}</span> : null}
           </motion.button>
 
-          <Liquid blur={4} contrast={16} fill="rgba(244, 63, 94, 0.25)">
-            <motion.button
+          <div className="reaction-combo">
+            <Liquid blur={4} contrast={16} fill="rgba(244, 63, 94, 0.25)">
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.08 }}
+                whileTap={{ scale: 0.85 }}
+                className="liquid-heart-btn"
+                onClick={() => onSendReaction('❤️')}
+                title="Send Heart"
+              >
+                <Heart size={16} fill="#f43f5e" color="#f43f5e" />
+              </motion.button>
+            </Liquid>
+
+            <button
               type="button"
-              whileHover={{ scale: 1.08 }}
-              whileTap={{ scale: 0.85 }}
-              className="liquid-heart-btn"
-              onClick={onSendHeart}
-              title="Send Appreciation"
+              className="reaction-chevron-btn"
+              onClick={() => setEmojiMenuOpen((o) => !o)}
+              title="More Emojis"
             >
-              <Heart size={16} fill="#f43f5e" color="#f43f5e" />
-            </motion.button>
-          </Liquid>
+              <ChevronUp size={13} />
+            </button>
+
+            <AnimatePresence>
+              {emojiMenuOpen ? (
+                <motion.div
+                  initial={{ opacity: 0, y: 8, scale: 0.9 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.9 }}
+                  className="emoji-picker-popover"
+                >
+                  {REACTION_EMOJIS.map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      className="emoji-pick-btn"
+                      onClick={() => {
+                        onSendReaction(em);
+                        setEmojiMenuOpen(false);
+                      }}
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </motion.div>
+              ) : null}
+            </AnimatePresence>
+          </div>
         </div>
       </footer>
     </>
