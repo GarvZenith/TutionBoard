@@ -162,7 +162,7 @@ export function ExpandedMediaModal({
   const p = media.participant;
   const hasVideo = isScreen
     ? Boolean(screenShareInfo?.isLocal && localScreenStream)
-    : Boolean(p && (p.isLocal ? localStream : remoteStreams[p.socketId]) && p.camOn);
+    : Boolean(p && (p.isLocal ? localStream : remoteStreams[p.socketId]) && !p.camOff);
   const relayUrl = isScreen
     ? screenShareInfo?.frameUrl
     : p && relayFrames[p.socketId];
@@ -258,7 +258,7 @@ export function SideDrawer({
                         {p.name} {p.role === 'teacher' ? '(Host)' : ''}
                       </div>
                       <div className="person-meta">
-                        {p.micOn ? 'Mic On' : 'Muted'} • {p.camOn ? 'Cam On' : 'Cam Off'}
+                        {!p.micMuted ? 'Mic On' : 'Muted'} • {!p.camOff ? 'Cam On' : 'Cam Off'}
                         {p.handRaised ? ' • Hand Raised' : ''}
                       </div>
                     </div>
@@ -266,8 +266,8 @@ export function SideDrawer({
                       <div className="person-actions">
                         <button
                           type="button"
-                          className={`mini-chip-btn ${p.canDrawOnTeacher ? 'on' : ''}`}
-                          onClick={() => onToggleDrawPermission(p.socketId, !p.canDrawOnTeacher)}
+                          className={`mini-chip-btn ${p.canDrawOnTeacherBoard ? 'on' : ''}`}
+                          onClick={() => onToggleDrawPermission(p.socketId, !p.canDrawOnTeacherBoard)}
                           title="Allow drawing on Teacher Board"
                         >
                           <PenTool size={13} />
@@ -278,7 +278,7 @@ export function SideDrawer({
                           onClick={() => onTeacherMute(p.socketId)}
                           title="Mute Mic"
                         >
-                          {p.micOn ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                          {!p.micMuted ? <Volume2 size={13} /> : <VolumeX size={13} />}
                         </button>
                       </div>
                     ) : null}

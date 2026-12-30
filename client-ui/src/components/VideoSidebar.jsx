@@ -18,10 +18,12 @@ function VideoTile({
   onTeacherMute,
 }) {
   const videoRef = useRef(null);
+  const isMicOn = participant.isLocal ? participant.micOn !== false && !participant.micMuted : !participant.micMuted;
+  const isCamOn = participant.isLocal ? participant.camOn !== false && !participant.camOff : !participant.camOff;
   const hasStream = participant.isLocal
-    ? Boolean(localStream && participant.camOn)
-    : Boolean(remoteStream && participant.camOn);
-  const hasRelayImg = !hasStream && Boolean(relayFrameUrl && participant.camOn);
+    ? Boolean(localStream && isCamOn)
+    : Boolean(remoteStream && isCamOn);
+  const hasRelayImg = !hasStream && Boolean(relayFrameUrl && isCamOn);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -47,8 +49,8 @@ function VideoTile({
         look="glow"
         colorVariant={participant.role === 'teacher' ? 'ocean' : 'forest'}
         theme={theme === 'dark' ? 'dark' : 'light'}
-        stream={participant.isLocal && participant.micOn ? localMicStream : null}
-        level={!participant.isLocal && participant.micOn ? 0.32 : 0}
+        stream={participant.isLocal && isMicOn ? localMicStream : null}
+        level={!participant.isLocal && isMicOn ? 0.32 : 0}
         scale={0.65}
         style={{ width: '100%', height: '100%', borderRadius: 12 }}
       >
@@ -66,8 +68,8 @@ function VideoTile({
           ) : (
             <div className="video-avatar-fallback">
               <BotAvatar
-                type={participant.role === 'teacher' ? 'clover' : 'clover'}
-                state={participant.micOn ? 'working' : 'default'}
+                type="clover"
+                state={isMicOn ? 'working' : 'default'}
                 size={42}
                 color={participant.role === 'teacher' ? '#3b82f6' : '#10b981'}
               />
@@ -85,18 +87,18 @@ function VideoTile({
                   <Hand size={11} />
                 </span>
               ) : null}
-              {participant.canDrawOnTeacher ? (
+              {participant.canDrawOnTeacherBoard ? (
                 <span className="tile-chip info" title="Can draw on Teacher Board">
                   <PenTool size={11} />
                 </span>
               ) : null}
-              <span className={`tile-chip ${participant.micOn ? 'on' : 'off'}`}>
-                {participant.micOn ? <Mic size={11} /> : <MicOff size={11} />}
+              <span className={`tile-chip ${isMicOn ? 'on' : 'off'}`}>
+                {isMicOn ? <Mic size={11} /> : <MicOff size={11} />}
               </span>
             </div>
           </div>
 
-          {isTeacherLocal && !participant.isLocal && participant.micOn ? (
+          {isTeacherLocal && !participant.isLocal && isMicOn ? (
             <button
               type="button"
               className="tile-mute-btn"
@@ -139,8 +141,16 @@ export function VideoSidebar({
     }
   }, [screenShareInfo?.isLocal, localScreenStream]);
 
+  const localWithState = localParticipant
+    ? {
+        ...localParticipant,
+        isLocal: true,
+        micMuted: localParticipant.micMuted,
+        camOff: localParticipant.camOff,
+      }
+    : null;
   const ordered = [
-    ...(localParticipant ? [{ ...localParticipant, isLocal: true }] : []),
+    ...(localWithState ? [localWithState] : []),
     ...participants.filter((p) => p.socketId !== localParticipant?.socketId),
   ];
 
@@ -162,7 +172,7 @@ export function VideoSidebar({
             localStream={localStream}
             remoteStream={remoteStreams[p.socketId]}
             relayFrameUrl={relayFrames[p.socketId]}
-            localMicStream={localParticipant?.micOn ? localStream : null}
+            localMicStream={!localParticipant?.micMuted ? localStream : null}
             theme={theme}
             onExpand={onExpandParticipant}
             onTeacherMute={onTeacherMute}
