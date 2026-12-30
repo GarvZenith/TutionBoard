@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { LobbyView } from './components/LobbyView';
 import { TopHeaderBar } from './components/TopHeaderBar';
 import { TopPaintDock, LeftPaintDock } from './components/PaintDocks';
+import { BoardOverlay } from './components/BoardOverlay';
 import { VideoSidebar } from './components/VideoSidebar';
 import { BottomDock } from './components/BottomDock';
 import {
@@ -24,6 +25,12 @@ import {
   renderStrokesCropDataUrl,
   measureHandwrittenNormalizedWidth,
   recognizeStrokesNativeOrCloud,
+  getItemsUnionBounds,
+  selectStrokesInRect,
+  selectStrokesInLasso,
+  transformSelectedItems,
+  rotateItemsAroundBox,
+  flipItemsInBox,
 } from './utils/canvasEngine';
 
 function getOrCreateClientId() {
@@ -87,6 +94,13 @@ export default function App() {
   const [autoShape, setAutoShape] = useState(false);
   const [ocrBusy, setOcrBusy] = useState(false);
   const [activeTemplate, setActiveTemplate] = useState('dots');
+  const [transparentSelection, setTransparentSelection] = useState(true);
+  const [selectionState, setSelectionState] = useState(null); // { boardId, ids: string[], box }
+  const [marqueeRect, setMarqueeRect] = useState(null);
+  const [lassoPoints, setLassoPoints] = useState(null);
+  const [textDragRect, setTextDragRect] = useState(null);
+  const [inlineTextBox, setInlineTextBox] = useState(null);
+  const [hoverCursor, setHoverCursor] = useState(null);
 
   // Media & Comms
   const [micOn, setMicOn] = useState(false);
@@ -121,6 +135,10 @@ export default function App() {
   const undoOwnerRef = useRef({});
   const writeCursorsRef = useRef({});
   const pendingMagicRef = useRef({ boardId: null, strokes: [], timer: null });
+  const twoFingerRef = useRef({ active: false, startX: 0, startY: 0, swiped: false });
+  const wheelSwipeRef = useRef({ sumX: 0, lastAt: 0, cooldownUntil: 0 });
+  const transformDragRef = useRef(null);
+  const activeCanvasStrokeRef = useRef(null);
 
   const teacherCanvasRef = useRef(null);
   const studentCanvasRef = useRef(null);
@@ -166,13 +184,346 @@ export default function App() {
     serverUrl,
     geminiApiKey,
     drawerTab,
+    transparentSelection,
+    selectionState,
   };
+
+  // Selection operations
+  const getCanvasDims = (boardId) => {
+    const c = boardId === 'teacher' ? teacherCanvasRef.current : studentCanvasRef.current;
+    const rect = c?.getBoundingClientRect();
+    return {
+      w: Math.max(320, rect?.width || 900),
+      h: Math.max(220, rect?.height || 520),
+    };
+  };
+
+  const syncSelectionBox = useCallback((boardId, ids) => {
+    if (!ids || !ids.length) {
+      setSelectionState(null);
+      return;
+    }
+    const b = ensureBoard(boardId);
+    const items = b.strokes.filter((s) => ids.includes(s.id));
+    const dims = getCanvasDims(boardId);
+    const box = getItemsUnionBounds(items, dims.w, dims.h, stateRef.current.zoom);
+    if (!box) {
+      setSelectionState(null);
+      return;
+    }
+    setSelectionState({ boardId, ids: items.map((s) => s.id), box });
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectionState(null);
+    setMarqueeRect(null);
+    setLassoPoints(null);
+  }, []);
 
   const showToast = useCallback((msg) => {
     setToastMsg(msg);
     clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToastMsg(''), 2600);
   }, []);
+
+  const commitBatchReplace = useCallback((boardId, removeIds, replacements) => {
+    const b = ensureBoard(boardId);
+    const removeSet = new Set(removeIds || []);
+    b.strokes = b.strokes.filter((s) => !removeSet.has(s.id));
+    if (Array.isArray(replacements)) {
+      b.strokes.push(...replacements);
+    }
+    renderBoardNow(boardId);
+    socketRef.current?.emit('board:replace-strokes', {
+      boardId,
+      removeIds,
+      replacements: Array.isArray(replacements) ? replacements : [],
+    });
+  }, []);
+
+  const handleSelectAll = useCallback(() => {
+    const boardId = stateRef.current.selectionState?.boardId || getActiveBoardId();
+    const b = ensureBoard(boardId);
+    const ids = b.strokes
+      .filter((s) => s.kind !== 'fill_bg' && s.tool !== 'eraser')
+      .map((s) => s.id);
+    if (!ids.length) {
+      showToast('Nothing on board to select');
+      return;
+    }
+    syncSelectionBox(boardId, ids);
+    setTool('select_rect');
+  }, [syncSelectionBox, showToast]);
+
+  const handleInvertSelection = useCallback(() => {
+    const boardId = stateRef.current.selectionState?.boardId || getActiveBoardId();
+    const b = ensureBoard(boardId);
+    const curSet = new Set(stateRef.current.selectionState?.ids || []);
+    const inv = b.strokes
+      .filter((s) => s.kind !== 'fill_bg' && s.tool !== 'eraser' && !curSet.has(s.id))
+      .map((s) => s.id);
+    if (!inv.length) {
+      clearSelection();
+      return;
+    }
+    syncSelectionBox(boardId, inv);
+  }, [clearSelection, syncSelectionBox]);
+
+  const handleDeleteSelection = useCallback(() => {
+    const curSel = stateRef.current.selectionState;
+    if (!curSel?.ids?.length) return;
+    const { boardId, ids } = curSel;
+    if (!canDrawOn(boardId)) {
+      showToast('Board is locked');
+      return;
+    }
+    commitBatchReplace(boardId, ids, []);
+    clearSelection();
+    showToast('Deleted selected objects');
+  }, [commitBatchReplace, clearSelection, showToast]);
+
+  const handleRotateSelection = useCallback(() => {
+    const curSel = stateRef.current.selectionState;
+    if (!curSel?.ids?.length) return;
+    const { boardId, ids, box } = curSel;
+    if (!canDrawOn(boardId)) return;
+    const b = ensureBoard(boardId);
+    const selectedItems = b.strokes.filter((s) => ids.includes(s.id));
+    const updated = rotateItemsAroundBox(selectedItems, box, 90);
+    commitBatchReplace(boardId, ids, updated);
+    syncSelectionBox(boardId, ids);
+  }, [commitBatchReplace, syncSelectionBox]);
+
+  const handleFlipSelection = useCallback((axis) => {
+    const curSel = stateRef.current.selectionState;
+    if (!curSel?.ids?.length) return;
+    const { boardId, ids, box } = curSel;
+    if (!canDrawOn(boardId)) return;
+    const b = ensureBoard(boardId);
+    const selectedItems = b.strokes.filter((s) => ids.includes(s.id));
+    const updated = flipItemsInBox(selectedItems, box, axis);
+    commitBatchReplace(boardId, ids, updated);
+    syncSelectionBox(boardId, ids);
+  }, [commitBatchReplace, syncSelectionBox]);
+
+  const handleCropToSelection = useCallback(() => {
+    if (!stateRef.current.selectionState?.box) return;
+    setZoom((z) => (z > 1.25 ? 1 : 1.35));
+    showToast('Toggled selection focus zoom');
+  }, [showToast]);
+
+  const startBoxMoveDrag = useCallback((e, canvasEl) => {
+    const curSel = stateRef.current.selectionState;
+    if (!curSel || !canvasEl) return;
+    const { boardId, ids, box } = curSel;
+    if (!canDrawOn(boardId)) return;
+    const b = ensureBoard(boardId);
+    const origItems = b.strokes.filter((s) => ids.includes(s.id));
+    const rect = canvasEl.getBoundingClientRect();
+    transformDragRef.current = {
+      mode: 'move',
+      boardId,
+      ids,
+      origBox: { ...box },
+      origItems,
+      startX: e.clientX,
+      startY: e.clientY,
+      rectW: Math.max(1, rect.width),
+      rectH: Math.max(1, rect.height),
+      latestItems: origItems,
+      latestBox: { ...box },
+    };
+  }, []);
+
+  const startBoxHandleDrag = useCallback((e, handle, canvasEl) => {
+    const curSel = stateRef.current.selectionState;
+    if (!curSel || !canvasEl) return;
+    const { boardId, ids, box } = curSel;
+    if (!canDrawOn(boardId)) return;
+    const b = ensureBoard(boardId);
+    const origItems = b.strokes.filter((s) => ids.includes(s.id));
+    const rect = canvasEl.getBoundingClientRect();
+    transformDragRef.current = {
+      mode: 'resize',
+      handle,
+      boardId,
+      ids,
+      origBox: { ...box },
+      origItems,
+      startX: e.clientX,
+      startY: e.clientY,
+      rectW: Math.max(1, rect.width),
+      rectH: Math.max(1, rect.height),
+      latestItems: origItems,
+      latestBox: { ...box },
+    };
+  }, []);
+
+  useEffect(() => {
+    const onWinMove = (e) => {
+      const td = transformDragRef.current;
+      if (!td) return;
+      const dx = (e.clientX - td.startX) / td.rectW;
+      const dy = (e.clientY - td.startY) / td.rectH;
+      let nextBox = { ...td.origBox };
+
+      if (td.mode === 'move') {
+        const clampedDx = Math.max(-td.origBox.minX, Math.min(1 - td.origBox.maxX, dx));
+        const clampedDy = Math.max(-td.origBox.minY, Math.min(1 - td.origBox.maxY, dy));
+        nextBox = {
+          minX: td.origBox.minX + clampedDx,
+          maxX: td.origBox.maxX + clampedDx,
+          minY: td.origBox.minY + clampedDy,
+          maxY: td.origBox.maxY + clampedDy,
+          bw: td.origBox.bw,
+          bh: td.origBox.bh,
+        };
+      } else {
+        const h = td.handle;
+        if (h.includes('w')) nextBox.minX = Math.min(td.origBox.maxX - 0.02, Math.max(0, td.origBox.minX + dx));
+        if (h.includes('e')) nextBox.maxX = Math.max(td.origBox.minX + 0.02, Math.min(1, td.origBox.maxX + dx));
+        if (h.includes('n')) nextBox.minY = Math.min(td.origBox.maxY - 0.02, Math.max(0, td.origBox.minY + dy));
+        if (h.includes('s')) nextBox.maxY = Math.max(td.origBox.minY + 0.02, Math.min(1, td.origBox.maxY + dy));
+        nextBox.bw = nextBox.maxX - nextBox.minX;
+        nextBox.bh = nextBox.maxY - nextBox.minY;
+      }
+
+      const transformed = transformSelectedItems(td.origItems, td.origBox, nextBox);
+      td.latestItems = transformed;
+      td.latestBox = nextBox;
+
+      const b = ensureBoard(td.boardId);
+      const idSet = new Set(td.ids);
+      b.strokes = [...b.strokes.filter((s) => !idSet.has(s.id)), ...transformed];
+      renderBoardNow(td.boardId);
+      setSelectionState({ boardId: td.boardId, ids: td.ids, box: nextBox });
+    };
+
+    const onWinUp = () => {
+      const td = transformDragRef.current;
+      if (!td) return;
+      transformDragRef.current = null;
+      if (td.latestItems) {
+        commitBatchReplace(td.boardId, td.ids, td.latestItems);
+      }
+    };
+
+    const onKeyDown = (e) => {
+      if (!stateRef.current.inClassroom) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        handleSelectAll();
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (stateRef.current.selectionState?.ids?.length) {
+          e.preventDefault();
+          handleDeleteSelection();
+        }
+      } else if (e.key === 'Escape') {
+        clearSelection();
+      }
+    };
+
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [commitBatchReplace, handleSelectAll, handleDeleteSelection, clearSelection]);
+
+  // Two-finger slide gestures (Touch screens & Windows EXE Trackpad horizontal slide)
+  const triggerBoardSlide = useCallback((direction) => {
+    const next = direction === 'to_student' ? 'student' : 'teacher';
+    setSplitView(false);
+    setActiveScreen(next);
+    showToast(next === 'teacher' ? 'Teacher Board' : 'Student Board');
+  }, [showToast]);
+
+  const handleStageWheel = useCallback((e) => {
+    if (e.ctrlKey) return;
+    if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) * 1.35 || Math.abs(e.deltaX) < 8) return;
+    const now = Date.now();
+    const ws = wheelSwipeRef.current;
+    if (now < ws.cooldownUntil) return;
+    if (now - ws.lastAt > 240) ws.sumX = 0;
+    ws.sumX += e.deltaX;
+    ws.lastAt = now;
+
+    if (ws.sumX > 85) {
+      ws.sumX = 0;
+      ws.cooldownUntil = now + 600;
+      triggerBoardSlide('to_student');
+    } else if (ws.sumX < -85) {
+      ws.sumX = 0;
+      ws.cooldownUntil = now + 600;
+      triggerBoardSlide('to_teacher');
+    }
+  }, [triggerBoardSlide]);
+
+  const handleStageTouchStart = useCallback((e) => {
+    if (e.touches && e.touches.length === 2) {
+      const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      twoFingerRef.current = { active: true, startX: mx, startY: my, swiped: false };
+      if (activeCanvasStrokeRef.current) {
+        const bId = activeCanvasStrokeRef.current.boardId;
+        activeCanvasStrokeRef.current = null;
+        delete liveStrokeRef.current[bId];
+        renderBoardNow(bId);
+      }
+    }
+  }, []);
+
+  const handleStageTouchMove = useCallback((e) => {
+    const tf = twoFingerRef.current;
+    if (!tf.active || tf.swiped || !e.touches || e.touches.length !== 2) return;
+    const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    const dx = mx - tf.startX;
+    const dy = my - tf.startY;
+    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+      tf.swiped = true;
+      triggerBoardSlide(dx < 0 ? 'to_student' : 'to_teacher');
+    }
+  }, [triggerBoardSlide]);
+
+  const handleStageTouchEnd = useCallback((e) => {
+    if (!e.touches || e.touches.length < 2) {
+      twoFingerRef.current.active = false;
+    }
+  }, []);
+
+  const commitInlineTextBox = useCallback(() => {
+    if (!inlineTextBox) return;
+    const txt = (inlineTextBox.text || '').trim();
+    const { boardId, x, y, w } = inlineTextBox;
+    setInlineTextBox(null);
+    if (!txt) return;
+    const stroke = {
+      id: `${clientIdRef.current}-text-${Date.now()}`,
+      kind: 'text',
+      tool: 'text',
+      color: stateRef.current.color,
+      opacity: stateRef.current.opacity,
+      width: stateRef.current.lineWidth,
+      points: [[Number(x.toFixed(4)), Number(y.toFixed(4))]],
+      maxWidth: Number(Math.max(0.14, w).toFixed(4)),
+      text: txt,
+      fontSize: 28,
+      authorClientId: clientIdRef.current,
+      createdAt: Date.now(),
+    };
+    ensureBoard(boardId).strokes.push(stroke);
+    renderBoardNow(boardId);
+    socketRef.current?.emit('board:stroke-commit', { boardId, stroke });
+  }, [inlineTextBox]);
+
+  const commitInlineTextRef = useRef(commitInlineTextBox);
+  commitInlineTextRef.current = commitInlineTextBox;
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -1158,7 +1509,6 @@ export default function App() {
 
   // Canvas Pointer Handler Hook
   const attachCanvasHandlers = (getBoardIdFn) => {
-    let activeStroke = null;
     let lastEmit = 0;
 
     const getNorm = (canvas, e) => {
@@ -1171,11 +1521,17 @@ export default function App() {
 
     return {
       onPointerDown: (e) => {
+        if (twoFingerRef.current.active) return;
         if (e.button !== 0 && e.pointerType === 'mouse') return;
         const canvas = e.currentTarget;
         const boardId = getBoardIdFn();
         const pt = getNorm(canvas, e);
         const s = stateRef.current;
+
+        if (inlineTextBox) {
+          commitInlineTextRef.current();
+          return;
+        }
 
         if (s.tool === 'picker') {
           const rect = canvas.getBoundingClientRect();
@@ -1192,6 +1548,34 @@ export default function App() {
 
         if (!canDrawOn(boardId)) {
           showToast('Teacher board is locked');
+          return;
+        }
+
+        if (s.tool === 'select_rect') {
+          clearSelection();
+          canvas.setPointerCapture?.(e.pointerId);
+          activeCanvasStrokeRef.current = { mode: 'select_rect', boardId, x1: pt[0], y1: pt[1], x2: pt[0], y2: pt[1] };
+          setMarqueeRect({ boardId, x1: pt[0], y1: pt[1], x2: pt[0], y2: pt[1] });
+          return;
+        }
+
+        if (s.tool === 'select_lasso') {
+          clearSelection();
+          canvas.setPointerCapture?.(e.pointerId);
+          activeCanvasStrokeRef.current = { mode: 'select_lasso', boardId, points: [pt] };
+          setLassoPoints({ boardId, points: [pt] });
+          return;
+        }
+
+        if (s.tool === 'text') {
+          canvas.setPointerCapture?.(e.pointerId);
+          activeCanvasStrokeRef.current = { mode: 'text_box', boardId, x1: pt[0], y1: pt[1], x2: pt[0], y2: pt[1] };
+          setTextDragRect({ boardId, x1: pt[0], y1: pt[1], x2: pt[0], y2: pt[1] });
+          return;
+        }
+
+        if (s.tool === 'sticky') {
+          setTextModal({ open: true, mode: 'sticky', anchor: pt, boardId });
           return;
         }
 
@@ -1213,35 +1597,60 @@ export default function App() {
           return;
         }
 
-        if (s.tool === 'text' || s.tool === 'sticky') {
-          setTextModal({ open: true, mode: s.tool, anchor: pt, boardId });
-          return;
-        }
-
+        clearSelection();
         canvas.setPointerCapture?.(e.pointerId);
-        activeStroke = {
-          id: `${clientIdRef.current}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-          kind: SHAPE_KINDS.has(s.tool) ? s.tool : 'stroke',
-          tool: s.tool,
-          brushType: s.brushType,
-          seed: Math.floor(Math.random() * 99999),
-          color: s.role === 'teacher' && boardId.startsWith('student:') ? '#ef4444' : s.color,
-          opacity: s.opacity,
-          width: s.lineWidth,
-          points: [pt],
-          authorClientId: clientIdRef.current,
-          createdAt: Date.now(),
+        const activeStroke = {
+          mode: 'draw',
+          boardId,
+          stroke: {
+            id: `${clientIdRef.current}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            kind: SHAPE_KINDS.has(s.tool) ? s.tool : 'stroke',
+            tool: s.tool,
+            brushType: s.brushType,
+            seed: Math.floor(Math.random() * 99999),
+            color: s.role === 'teacher' && boardId.startsWith('student:') ? '#ef4444' : s.color,
+            opacity: s.opacity,
+            width: s.lineWidth,
+            points: [pt],
+            authorClientId: clientIdRef.current,
+            createdAt: Date.now(),
+          },
         };
-        liveStrokeRef.current[boardId] = activeStroke;
+        activeCanvasStrokeRef.current = activeStroke;
+        liveStrokeRef.current[boardId] = activeStroke.stroke;
         renderBoardNow(boardId);
       },
 
       onPointerMove: (e) => {
-        if (!activeStroke) return;
         const canvas = e.currentTarget;
         const boardId = getBoardIdFn();
         const pt = getNorm(canvas, e);
+        if (e.pointerType !== 'touch') {
+          setHoverCursor({ boardId, xPct: pt[0] * 100, yPct: pt[1] * 100 });
+        }
 
+        const op = activeCanvasStrokeRef.current;
+        if (!op || twoFingerRef.current.active) return;
+
+        if (op.mode === 'select_rect') {
+          op.x2 = pt[0];
+          op.y2 = pt[1];
+          setMarqueeRect({ boardId, x1: op.x1, y1: op.y1, x2: op.x2, y2: op.y2 });
+          return;
+        }
+        if (op.mode === 'select_lasso') {
+          op.points.push(pt);
+          setLassoPoints({ boardId, points: [...op.points] });
+          return;
+        }
+        if (op.mode === 'text_box') {
+          op.x2 = pt[0];
+          op.y2 = pt[1];
+          setTextDragRect({ boardId, x1: op.x1, y1: op.y1, x2: op.x2, y2: op.y2 });
+          return;
+        }
+
+        const activeStroke = op.stroke;
         if (SHAPE_KINDS.has(activeStroke.kind)) {
           activeStroke.points = [activeStroke.points[0], pt];
         } else {
@@ -1257,10 +1666,52 @@ export default function App() {
       },
 
       onPointerUp: () => {
-        if (!activeStroke) return;
-        const boardId = getBoardIdFn();
-        const finished = activeStroke;
-        activeStroke = null;
+        const op = activeCanvasStrokeRef.current;
+        if (!op) return;
+        activeCanvasStrokeRef.current = null;
+        const boardId = op.boardId;
+
+        if (op.mode === 'select_rect') {
+          setMarqueeRect(null);
+          const dims = getCanvasDims(boardId);
+          const ids = selectStrokesInRect(
+            ensureBoard(boardId).strokes,
+            [op.x1, op.y1, op.x2, op.y2],
+            dims.w,
+            dims.h,
+            stateRef.current.zoom
+          );
+          if (ids.length) syncSelectionBox(boardId, ids);
+          else showToast('No objects inside box');
+          return;
+        }
+
+        if (op.mode === 'select_lasso') {
+          const pts = op.points.slice();
+          setLassoPoints(null);
+          const dims = getCanvasDims(boardId);
+          const ids = selectStrokesInLasso(
+            ensureBoard(boardId).strokes,
+            pts,
+            dims.w,
+            dims.h,
+            stateRef.current.zoom
+          );
+          if (ids.length) syncSelectionBox(boardId, ids);
+          else showToast('No objects inside lasso');
+          return;
+        }
+
+        if (op.mode === 'text_box') {
+          setTextDragRect(null);
+          const x = Math.min(op.x1, op.x2);
+          const y = Math.min(op.y1, op.y2);
+          const w = Math.max(0.24, Math.abs(op.x2 - op.x1));
+          setInlineTextBox({ boardId, x: Math.min(0.74, x), y: Math.min(0.84, y), w, text: '' });
+          return;
+        }
+
+        const finished = op.stroke;
         delete liveStrokeRef.current[boardId];
 
         if (stateRef.current.autoShape && finished.tool === 'pen') {
@@ -1268,6 +1719,7 @@ export default function App() {
           if (snapped) {
             finished.kind = snapped.kind;
             finished.points = snapped.points;
+            showToast(`Snapped ${snapped.kind}`);
           }
         }
 
@@ -1284,6 +1736,13 @@ export default function App() {
             clearTimeout(batch.timer);
             batch.timer = setTimeout(runMagicBatch, 620);
           }
+        }
+      },
+
+      onPointerLeave: () => setHoverCursor(null),
+      onDoubleClick: () => {
+        if (stateRef.current.selectionState) {
+          clearSelection();
         }
       },
     };
@@ -1384,7 +1843,13 @@ export default function App() {
           onChangeOpacity={setOpacity}
         />
 
-        <main className="boards-stage">
+        <main
+          className="boards-stage"
+          onWheel={handleStageWheel}
+          onTouchStart={handleStageTouchStart}
+          onTouchMove={handleStageTouchMove}
+          onTouchEnd={handleStageTouchEnd}
+        >
           <TopPaintDock
             tool={tool}
             onSelectTool={setTool}
@@ -1399,6 +1864,15 @@ export default function App() {
             onCycleTemplate={cycleTemplate}
             onNewLine={triggerNewLine}
             theme={theme}
+            transparentSelection={transparentSelection}
+            onToggleTransparentSelection={() => setTransparentSelection((v) => !v)}
+            hasSelection={Boolean(selectionState?.ids?.length)}
+            onSelectAll={handleSelectAll}
+            onInvertSelection={handleInvertSelection}
+            onDeleteSelection={handleDeleteSelection}
+            onRotateSelection={handleRotateSelection}
+            onFlipSelection={handleFlipSelection}
+            onCropToSelection={handleCropToSelection}
           />
 
           <div className={`boards-grid ${splitView ? 'split' : 'single'}`}>
@@ -1415,11 +1889,35 @@ export default function App() {
                       : 'View only'}
                   </span>
                 </div>
-                <canvas
-                  ref={teacherCanvasRef}
-                  className="board-canvas"
-                  {...teacherHandlers}
-                />
+                <div className="board-canvas-wrap">
+                  <canvas
+                    ref={teacherCanvasRef}
+                    className="board-canvas"
+                    {...teacherHandlers}
+                  />
+                  <BoardOverlay
+                    boardId="teacher"
+                    canvasRef={teacherCanvasRef}
+                    selectionState={selectionState}
+                    marqueeRect={marqueeRect}
+                    lassoPoints={lassoPoints}
+                    textDragRect={textDragRect}
+                    inlineTextBox={inlineTextBox}
+                    onUpdateInlineText={(patch) => setInlineTextBox((b) => (b ? { ...b, ...patch } : b))}
+                    onCommitInlineText={commitInlineTextBox}
+                    onCancelInlineText={() => setInlineTextBox(null)}
+                    onStartBoxDrag={startBoxMoveDrag}
+                    onStartHandleDrag={startBoxHandleDrag}
+                    onRotateSelection={handleRotateSelection}
+                    onFlipSelection={handleFlipSelection}
+                    onDeleteSelection={handleDeleteSelection}
+                    onClearSelection={clearSelection}
+                    textColor={color}
+                    hoverCursor={hoverCursor}
+                    tool={tool}
+                    lineWidth={lineWidth}
+                  />
+                </div>
               </section>
             ) : null}
 
@@ -1460,11 +1958,35 @@ export default function App() {
                     </div>
                   ) : null}
                 </div>
-                <canvas
-                  ref={studentCanvasRef}
-                  className="board-canvas"
-                  {...studentHandlers}
-                />
+                <div className="board-canvas-wrap">
+                  <canvas
+                    ref={studentCanvasRef}
+                    className="board-canvas"
+                    {...studentHandlers}
+                  />
+                  <BoardOverlay
+                    boardId={getStudentBoardId()}
+                    canvasRef={studentCanvasRef}
+                    selectionState={selectionState}
+                    marqueeRect={marqueeRect}
+                    lassoPoints={lassoPoints}
+                    textDragRect={textDragRect}
+                    inlineTextBox={inlineTextBox}
+                    onUpdateInlineText={(patch) => setInlineTextBox((b) => (b ? { ...b, ...patch } : b))}
+                    onCommitInlineText={commitInlineTextBox}
+                    onCancelInlineText={() => setInlineTextBox(null)}
+                    onStartBoxDrag={startBoxMoveDrag}
+                    onStartHandleDrag={startBoxHandleDrag}
+                    onRotateSelection={handleRotateSelection}
+                    onFlipSelection={handleFlipSelection}
+                    onDeleteSelection={handleDeleteSelection}
+                    onClearSelection={clearSelection}
+                    textColor={color}
+                    hoverCursor={hoverCursor}
+                    tool={tool}
+                    lineWidth={lineWidth}
+                  />
+                </div>
               </section>
             ) : null}
           </div>

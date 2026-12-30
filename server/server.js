@@ -516,28 +516,42 @@ function createClassroomServer(options = {}) {
     socket.on('board:replace-strokes', (payload = {}) => {
       const { room, participant } = getContext();
       if (!room || !participant) return;
-      const { boardId, removeIds, replacement } = payload;
-      if (!canDrawOnBoard(participant, boardId) || !replacement) return;
+      const { boardId, removeIds, replacement, replacements } = payload;
+      if (!canDrawOnBoard(participant, boardId)) return;
       const board = room.boards.get(boardId);
       if (!board) return;
+
+      const normalizeReplacement = (item) => ({
+        id: item.id || `${socket.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: item.kind || 'stroke',
+        tool: item.tool || 'pen',
+        brushType: item.brushType || 'brush',
+        opacity: item.opacity !== undefined ? Number(item.opacity) : 1,
+        seed: item.seed ? Number(item.seed) : 1,
+        color: item.color || '#1e293b',
+        width: Number(item.width || 3),
+        points: Array.isArray(item.points) ? item.points : [[0.1, 0.1]],
+        text: item.text ? String(item.text).slice(0, 500) : undefined,
+        fontSize: item.fontSize ? Number(item.fontSize) : undefined,
+        fontFamily: item.fontFamily || undefined,
+        maxWidth: item.maxWidth ? Number(item.maxWidth) : undefined,
+        fill: item.fill || undefined,
+        authorClientId: item.authorClientId || participant.clientId,
+        authorName: item.authorName || participant.name,
+        createdAt: item.createdAt || Date.now(),
+      });
+
       const removeSet = new Set(Array.isArray(removeIds) ? removeIds : []);
       board.strokes = board.strokes.filter((s) => !removeSet.has(s.id));
-      const saved = {
-        id: replacement.id || `${socket.id}-${Date.now()}`,
-        kind: replacement.kind || 'text',
-        tool: replacement.tool || 'text',
-        color: replacement.color || '#1e293b',
-        width: Number(replacement.width || 3),
-        points: Array.isArray(replacement.points) ? replacement.points : [[0.1, 0.1]],
-        text: String(replacement.text || '').slice(0, 500),
-        fontSize: Number(replacement.fontSize || 28),
-        fontFamily: replacement.fontFamily || 'handwritten',
-        fill: replacement.fill || undefined,
-        authorClientId: participant.clientId,
-        authorName: participant.name,
-        createdAt: Date.now(),
-      };
-      board.strokes.push(saved);
+
+      if (Array.isArray(replacements)) {
+        for (const rep of replacements) {
+          if (rep) board.strokes.push(normalizeReplacement(rep));
+        }
+      } else if (replacement) {
+        board.strokes.push(normalizeReplacement(replacement));
+      }
+
       io.to(room.code).emit('board:sync', {
         boardId,
         template: board.template,

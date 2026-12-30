@@ -4,6 +4,9 @@ import { ThinkingOrb } from 'thinking-orbs';
 import {
   Pencil, PaintBucket, Pipette, Type, StickyNote, Shapes,
   Eraser, CornerDownLeft, Sparkles, CircleDot, ChevronDown, Grid, Plus,
+  BoxSelect, Lasso, CheckSquare, ArrowLeftRight, Eraser as TrashIcon,
+  Crop, RotateCw, FlipHorizontal, FlipVertical, ChevronLeft, ChevronRight,
+  Check,
 } from 'lucide-react';
 import {
   BRUSH_LIST,
@@ -28,8 +31,17 @@ export function TopPaintDock({
   onCycleTemplate,
   onNewLine,
   theme,
+  transparentSelection,
+  onToggleTransparentSelection,
+  hasSelection,
+  onSelectAll,
+  onInvertSelection,
+  onDeleteSelection,
+  onRotateSelection,
+  onFlipSelection,
+  onCropToSelection,
 }) {
-  const [popover, setPopover] = useState(null); // 'brushes' | 'shapes' | null
+  const [popover, setPopover] = useState(null); // 'select' | 'brushes' | 'shapes' | null
   const dockRef = useRef(null);
 
   useEffect(() => {
@@ -42,11 +54,163 @@ export function TopPaintDock({
     return () => window.removeEventListener('pointerdown', close);
   }, []);
 
+  const isSelectTool = tool === 'select_rect' || tool === 'select_lasso';
   const isShapeTool = SHAPE_KINDS.has(tool);
   const activeBrush = BRUSH_LIST.find((b) => b.id === brushType) || BRUSH_LIST[0];
 
   return (
     <div className="paint-top-dock" ref={dockRef}>
+      <div className="dock-group">
+        <div className="dock-popover-anchor">
+          <motion.button
+            type="button"
+            whileTap={{ scale: 0.92 }}
+            className={`dock-tool-btn ${isSelectTool ? 'active' : ''}`}
+            onClick={() => {
+              if (popover === 'select') setPopover(null);
+              else {
+                if (!isSelectTool) onSelectTool('select_rect');
+                setPopover('select');
+              }
+            }}
+            title="Select & Transform Objects (Move / Resize)"
+          >
+            {tool === 'select_lasso' ? <Lasso size={15} /> : <BoxSelect size={15} />}
+            <ChevronDown size={11} />
+          </motion.button>
+
+          <AnimatePresence>
+            {popover === 'select' ? (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.92, y: -6 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.92, y: -6 }}
+                transition={{ type: 'spring', stiffness: 500, damping: 32 }}
+                className="dock-popover select-popover"
+                style={{ transformOrigin: 'top left' }}
+              >
+                <div className="popover-title">Selection</div>
+                <button
+                  type="button"
+                  className={`brush-row-btn ${tool === 'select_rect' ? 'active' : ''}`}
+                  onClick={() => {
+                    onSelectTool('select_rect');
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl"><BoxSelect size={14} /> Rectangle</span>
+                </button>
+                <button
+                  type="button"
+                  className={`brush-row-btn ${tool === 'select_lasso' ? 'active' : ''}`}
+                  onClick={() => {
+                    onSelectTool('select_lasso');
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl"><Lasso size={14} /> Free-form</span>
+                </button>
+
+                <div className="sel-sep" />
+
+                <button
+                  type="button"
+                  className="brush-row-btn"
+                  onClick={() => {
+                    onSelectAll();
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl"><CheckSquare size={14} /> Select all</span>
+                  <span className="kbd-hint">Ctrl+A</span>
+                </button>
+                <button
+                  type="button"
+                  className="brush-row-btn"
+                  onClick={() => {
+                    onInvertSelection();
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl"><ArrowLeftRight size={14} /> Invert selection</span>
+                </button>
+                <button
+                  type="button"
+                  className={`brush-row-btn ${transparentSelection ? 'active' : ''}`}
+                  onClick={() => {
+                    onToggleTransparentSelection();
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl">
+                    {transparentSelection ? <Check size={14} /> : <span className="spacer-14" />}
+                    Transparent selection
+                  </span>
+                </button>
+
+                <div className="sel-sep" />
+
+                <button
+                  type="button"
+                  className="brush-row-btn danger-row"
+                  disabled={!hasSelection}
+                  onClick={() => {
+                    onDeleteSelection();
+                    setPopover(null);
+                  }}
+                >
+                  <span className="sel-item-lbl"><TrashIcon size={14} /> Delete</span>
+                  <span className="kbd-hint">Delete</span>
+                </button>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        </div>
+
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.9 }}
+          className="dock-tool-btn"
+          disabled={!hasSelection}
+          onClick={onCropToSelection}
+          title="Fit View to Selection"
+        >
+          <Crop size={14} />
+        </motion.button>
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.9 }}
+          className="dock-tool-btn"
+          disabled={!hasSelection}
+          onClick={onRotateSelection}
+          title="Rotate Selection 90°"
+        >
+          <RotateCw size={14} />
+        </motion.button>
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.9 }}
+          className="dock-tool-btn"
+          disabled={!hasSelection}
+          onClick={() => onFlipSelection('h')}
+          title="Flip Selection Horizontal"
+        >
+          <FlipHorizontal size={14} />
+        </motion.button>
+        <motion.button
+          type="button"
+          whileTap={{ scale: 0.9 }}
+          className="dock-tool-btn hide-xs"
+          disabled={!hasSelection}
+          onClick={() => onFlipSelection('v')}
+          title="Flip Selection Vertical"
+        >
+          <FlipVertical size={14} />
+        </motion.button>
+      </div>
+
+      <span className="dock-sep" />
+
       <div className="dock-group">
         <div className="dock-popover-anchor">
           <motion.button
@@ -122,7 +286,7 @@ export function TopPaintDock({
           whileTap={{ scale: 0.9 }}
           className={`dock-tool-btn ${tool === 'text' ? 'active' : ''}`}
           onClick={() => onSelectTool('text')}
-          title="Text Box"
+          title="Text Box (Drag or Click Anywhere on Board)"
         >
           <Type size={15} />
         </motion.button>
@@ -260,76 +424,107 @@ export function LeftPaintDock({
   onChangeOpacity,
 }) {
   const [recentColors, setRecentColors] = useState([]);
+  const [collapsed, setCollapsed] = useState(false);
 
   const handlePickCustom = (hex) => {
     onSelectColor(hex);
-    setRecentColors((prev) => [hex, ...prev.filter((c) => c !== hex)].slice(0, 5));
+    setRecentColors((prev) => [hex, ...prev.filter((c) => c !== hex)].slice(0, 4));
   };
 
   return (
-    <aside className="paint-left-dock">
-      <div className="active-color-badge" style={{ background: color }} title={`Current Color ${color}`} />
+    <div className={`floating-left-wrap ${collapsed ? 'collapsed' : ''}`}>
+      <AnimatePresence initial={false}>
+        {!collapsed ? (
+          <motion.aside
+            key="paint-left-panel"
+            initial={{ opacity: 0, x: -24, scale: 0.94 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
+            exit={{ opacity: 0, x: -24, scale: 0.94 }}
+            transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+            className="paint-left-dock floating-card"
+          >
+            <div className="active-color-badge" style={{ background: color }} title={`Current Color ${color}`} />
 
-      <div className="paint-grid">
-        {[...PAINT_COLORS_ROW1, ...PAINT_COLORS_ROW2].map((hex) => (
-          <button
-            key={hex}
-            type="button"
-            className={`paint-swatch ${color.toLowerCase() === hex.toLowerCase() ? 'active' : ''}`}
-            style={{ background: hex }}
-            onClick={() => onSelectColor(hex)}
-            title={hex}
-          />
-        ))}
-      </div>
+            <div className="paint-grid">
+              {[...PAINT_COLORS_ROW1, ...PAINT_COLORS_ROW2].map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  className={`paint-swatch ${color.toLowerCase() === hex.toLowerCase() ? 'active' : ''}`}
+                  style={{ background: hex }}
+                  onClick={() => onSelectColor(hex)}
+                  title={hex}
+                />
+              ))}
+            </div>
 
-      {recentColors.length > 0 ? (
-        <div className="recent-colors-row">
-          {recentColors.map((hex) => (
-            <button
-              key={hex}
-              type="button"
-              className="paint-swatch mini"
-              style={{ background: hex }}
-              onClick={() => onSelectColor(hex)}
-            />
-          ))}
-        </div>
-      ) : null}
+            {recentColors.length > 0 ? (
+              <div className="recent-colors-row">
+                {recentColors.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    className="paint-swatch mini"
+                    style={{ background: hex }}
+                    onClick={() => onSelectColor(hex)}
+                  />
+                ))}
+              </div>
+            ) : null}
 
-      <label className="color-wheel-btn" title="Custom Color Picker">
-        <span className="wheel-ring" />
-        <Plus size={12} className="wheel-plus" />
-        <input
-          type="color"
-          value={color}
-          onChange={(e) => handlePickCustom(e.target.value)}
-        />
-      </label>
+            <label className="color-wheel-btn" title="Custom Color Picker">
+              <span className="wheel-ring" />
+              <Plus size={12} className="wheel-plus" />
+              <input
+                type="color"
+                value={color}
+                onChange={(e) => handlePickCustom(e.target.value)}
+              />
+            </label>
 
-      <div className="dock-slider-group">
-        <span className="slider-lbl">Size {lineWidth}</span>
-        <input
-          type="range"
-          min="1"
-          max="32"
-          value={lineWidth}
-          onChange={(e) => onChangeWidth(Number(e.target.value))}
-          className="compact-slider"
-        />
-      </div>
+            <div className="vertical-sliders-row">
+              <div className="v-slider-col" title={`Size ${lineWidth}`}>
+                <span className="slider-lbl">Sz {lineWidth}</span>
+                <div className="v-range-wrap">
+                  <input
+                    type="range"
+                    min="1"
+                    max="32"
+                    value={lineWidth}
+                    onChange={(e) => onChangeWidth(Number(e.target.value))}
+                    className="vertical-slider"
+                  />
+                </div>
+              </div>
 
-      <div className="dock-slider-group">
-        <span className="slider-lbl">Opacity {Math.round(opacity * 100)}%</span>
-        <input
-          type="range"
-          min="15"
-          max="100"
-          value={Math.round(opacity * 100)}
-          onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
-          className="compact-slider"
-        />
-      </div>
-    </aside>
+              <div className="v-slider-col" title={`Opacity ${Math.round(opacity * 100)}%`}>
+                <span className="slider-lbl">Op {Math.round(opacity * 100)}%</span>
+                <div className="v-range-wrap">
+                  <input
+                    type="range"
+                    min="15"
+                    max="100"
+                    value={Math.round(opacity * 100)}
+                    onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
+                    className="vertical-slider"
+                  />
+                </div>
+              </div>
+            </div>
+          </motion.aside>
+        ) : null}
+      </AnimatePresence>
+
+      <motion.button
+        type="button"
+        whileHover={{ scale: 1.06 }}
+        whileTap={{ scale: 0.92 }}
+        className="left-dock-arrow-btn"
+        onClick={() => setCollapsed((c) => !c)}
+        title={collapsed ? 'Expand Palette & Sliders' : 'Collapse Palette Bar'}
+      >
+        {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+      </motion.button>
+    </div>
   );
 }

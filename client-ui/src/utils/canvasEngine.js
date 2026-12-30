@@ -275,9 +275,19 @@ export function drawStrokeItem(ctx, w, h, item, template, theme, zoom = 1) {
     ctx.fillStyle = inkColor;
     ctx.font = `600 ${fSize}px "Segoe Script", "Bradley Hand", "Comic Sans MS", cursive`;
     ctx.textBaseline = 'top';
-    String(item.text)
-      .split('\n')
-      .forEach((line, idx) => ctx.fillText(line, px, py + idx * (fSize * 1.25)));
+    const rawLines = String(item.text).split('\n');
+    const outLines = [];
+    if (item.maxWidth && item.maxWidth > 0.04) {
+      const maxPx = item.maxWidth * w;
+      for (const rl of rawLines) {
+        const wrapped = wrapTextLines(ctx, rl, maxPx);
+        if (wrapped.length) outLines.push(...wrapped);
+        else outLines.push('');
+      }
+    } else {
+      outLines.push(...rawLines);
+    }
+    outLines.forEach((line, idx) => ctx.fillText(line, px, py + idx * (fSize * 1.25)));
     ctx.restore();
     return;
   }
@@ -550,8 +560,51 @@ export function renderCanvasBoard(canvas, strokes, liveStroke, template, theme, 
   }
 }
 
+function rdpSimplify(pts, eps) {
+  if (!pts || pts.length <= 2) return pts || [];
+  let maxDist = 0;
+  let idx = 0;
+  const [x1, y1] = pts[0];
+  const [x2, y2] = pts[pts.length - 1];
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const [px, py] = pts[i];
+    let dist;
+    if (lenSq < 1e-10) {
+      dist = Math.hypot(px - x1, py - y1);
+    } else {
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+      dist = Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+    if (dist > maxDist) {
+      maxDist = dist;
+      idx = i;
+    }
+  }
+  if (maxDist > eps) {
+    const left = rdpSimplify(pts.slice(0, idx + 1), eps);
+    const right = rdpSimplify(pts.slice(idx), eps);
+    return left.slice(0, -1).concat(right);
+  }
+  return [pts[0], pts[pts.length - 1]];
+}
+
+function polygonAreaNorm(poly) {
+  if (!poly || poly.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0; i < poly.length; i += 1) {
+    const [x1, y1] = poly[i];
+    const [x2, y2] = poly[(i + 1) % poly.length];
+    sum += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(sum) / 2;
+}
+
 export function detectSimpleShape(points) {
-  if (!points || points.length < 10) return null;
+  if (!points || points.length < 6) return null;
   let minX = 1, maxX = 0, minY = 1, maxY = 0;
   let pathLen = 0;
   for (let i = 0; i < points.length; i += 1) {
@@ -564,41 +617,112 @@ export function detectSimpleShape(points) {
   }
   const bw = maxX - minX;
   const bh = maxY - minY;
+  const diag = Math.hypot(bw, bh);
+  if (diag < 0.045) return null;
+
   const startEndDist = Math.hypot(
     points[points.length - 1][0] - points[0][0],
     points[points.length - 1][1] - points[0][1]
   );
 
-  if (pathLen > 0.05 && startEndDist > pathLen * 0.88) {
+  // Straight line check
+  if (startEndDist > pathLen * 0.87 && pathLen > 0.04) {
     return { kind: 'line', points: [points[0], points[points.length - 1]] };
   }
-  if (bw < 0.04 || bh < 0.04) return null;
 
-  const diag = Math.hypot(bw, bh);
-  if (startEndDist > diag * 0.35) return null;
+  // Open shape arrow / V check if ends are apart
+  if (startEndDist > diag * 0.42) {
+    const simpOpen = rdpSimplify(points, diag * 0.075);
+    if (simpOpen.length >= 3 && simpOpen.length <= 5) {
+      const seg1 = Math.hypot(simpOpen[1][0] - simpOpen[0][0], simpOpen[1][1] - simpOpen[0][1]);
+      const last = simpOpen[simpOpen.length - 1];
+      const prev = simpOpen[simpOpen.length - 2];
+      const segEnd = Math.hypot(last[0] - prev[0], last[1] - prev[1]);
+      if (seg1 > diag * 0.45 && segEnd < seg1 * 0.65) {
+        return { kind: 'arrow', points: [simpOpen[0], prev] };
+      }
+    }
+    return null;
+  }
 
+  if (bw < 0.035 || bh < 0.035) return null;
+
+  // Closed shape simplification (drop closing duplicate vertex)
+  const closedPolyRaw = rdpSimplify(points, Math.max(0.012, diag * 0.075));
+  const verts = closedPolyRaw.slice();
+  if (verts.length > 2) {
+    const dClose = Math.hypot(verts[0][0] - verts[verts.length - 1][0], verts[0][1] - verts[verts.length - 1][1]);
+    if (dClose < diag * 0.22) verts.pop();
+  }
+
+  const area = polygonAreaNorm(verts);
+  const rectArea = bw * bh;
+  const fillRatio = area / Math.max(1e-6, rectArea);
+
+  // Check vertex-based polygons BEFORE ellipse fallback!
+  if (verts.length === 3) {
+    // Check if right triangle (two perpendicular edges aligned near box axes)
+    const hasCornerNearBox = verts.some((v) => {
+      const nearLeft = Math.abs(v[0] - minX) < bw * 0.22;
+      const nearRight = Math.abs(v[0] - maxX) < bw * 0.22;
+      const nearTop = Math.abs(v[1] - minY) < bh * 0.22;
+      const nearBot = Math.abs(v[1] - maxY) < bh * 0.22;
+      return (nearLeft || nearRight) && (nearTop || nearBot);
+    });
+    if (hasCornerNearBox && fillRatio > 0.32 && fillRatio < 0.65) {
+      return { kind: 'triangle', points: verts };
+    }
+    return { kind: 'triangle', points: verts };
+  }
+
+  if (verts.length === 4) {
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    // Diamond vertices sit near top/bottom/left/right midpoints
+    const diamondHits = verts.filter((v) => {
+      const topMid = Math.abs(v[0] - cx) < bw * 0.24 && Math.abs(v[1] - minY) < bh * 0.24;
+      const botMid = Math.abs(v[0] - cx) < bw * 0.24 && Math.abs(v[1] - maxY) < bh * 0.24;
+      const leftMid = Math.abs(v[0] - minX) < bw * 0.24 && Math.abs(v[1] - cy) < bh * 0.24;
+      const rightMid = Math.abs(v[0] - maxX) < bw * 0.24 && Math.abs(v[1] - cy) < bh * 0.24;
+      return topMid || botMid || leftMid || rightMid;
+    }).length;
+    if (diamondHits >= 3 && fillRatio < 0.72) {
+      return { kind: 'diamond', points: [[minX, minY], [maxX, maxY]] };
+    }
+    return { kind: 'rect', points: [[minX, minY], [maxX, maxY]] };
+  }
+
+  if (verts.length === 5 && fillRatio > 0.45 && fillRatio < 0.85) {
+    return { kind: 'pentagon', points: [[minX, minY], [maxX, maxY]] };
+  }
+  if (verts.length === 6 && fillRatio > 0.5 && fillRatio < 0.88) {
+    return { kind: 'hexagon', points: [[minX, minY], [maxX, maxY]] };
+  }
+
+  // Fallback rectangle edge alignment check (rounded rects with 5-7 RDP points)
+  let rectBorderHits = 0;
+  for (const [x, y] of points) {
+    const dx = Math.min(Math.abs(x - minX), Math.abs(x - maxX)) / bw;
+    const dy = Math.min(Math.abs(y - minY), Math.abs(y - maxY)) / bh;
+    if (Math.min(dx, dy) < 0.13) rectBorderHits += 1;
+  }
+  if (rectBorderHits / points.length > 0.76 && fillRatio > 0.75) {
+    return { kind: 'rect', points: [[minX, minY], [maxX, maxY]] };
+  }
+
+  // Strict circle / ellipse radial error check
   const cx = (minX + maxX) / 2;
   const cy = (minY + maxY) / 2;
   const radii = points.map((p) => Math.hypot((p[0] - cx) / (bw / 2 || 0.01), (p[1] - cy) / (bh / 2 || 0.01)));
   const avgR = radii.reduce((a, b) => a + b, 0) / radii.length;
   const devR = radii.reduce((a, b) => a + Math.abs(b - avgR), 0) / radii.length;
-  if (devR < 0.22 && avgR > 0.72) {
+  if (devR < 0.16 && avgR > 0.76 && verts.length >= 6) {
     return { kind: 'circle', points: [[minX, minY], [maxX, maxY]] };
-  }
-
-  let rectBorderHits = 0;
-  for (const [x, y] of points) {
-    const dx = Math.min(Math.abs(x - minX), Math.abs(x - maxX)) / bw;
-    const dy = Math.min(Math.abs(y - minY), Math.abs(y - maxY)) / bh;
-    if (Math.min(dx, dy) < 0.14) rectBorderHits += 1;
-  }
-  if (rectBorderHits / points.length > 0.72) {
-    return { kind: 'rect', points: [[minX, minY], [maxX, maxY]] };
   }
   return null;
 }
 
-export function getStrokeBounds(points) {
+export function getStrokeBounds(points, item = null, canvasW = 900, canvasH = 520, zoom = 1) {
   let minX = 1, maxX = 0, minY = 1, maxY = 0;
   for (const p of points || []) {
     if (p[0] < minX) minX = p[0];
@@ -606,7 +730,164 @@ export function getStrokeBounds(points) {
     if (p[1] < minY) minY = p[1];
     if (p[1] > maxY) maxY = p[1];
   }
+
+  if (item && (item.kind === 'text' || item.kind === 'sticky') && item.text && points?.length) {
+    const baseScale = Math.max(0.7, Math.min(1.6, canvasW / 900)) * zoom;
+    if (item.kind === 'sticky') {
+      const boxW = Math.max(150, 200 * baseScale) / Math.max(1, canvasW);
+      const lineCount = Math.max(1, String(item.text).split('\n').length + 1);
+      const boxH = Math.max(96, lineCount * 24 * baseScale + 28) / Math.max(1, canvasH);
+      minX = points[0][0];
+      minY = points[0][1];
+      maxX = Math.min(1, minX + boxW);
+      maxY = Math.min(1, minY + boxH);
+    } else {
+      const fSize = Math.round((item.fontSize || 28) * baseScale);
+      const probe = document.createElement('canvas').getContext('2d');
+      probe.font = `600 ${fSize}px "Segoe Script", "Bradley Hand", "Comic Sans MS", cursive`;
+      const lines = String(item.text).split('\n');
+      let maxLineW = 0;
+      for (const ln of lines) {
+        const wPx = probe.measureText(ln).width;
+        if (wPx > maxLineW) maxLineW = wPx;
+      }
+      const normW = item.maxWidth ? Math.min(Math.max(0.06, item.maxWidth), Math.max(0.05, maxLineW / Math.max(1, canvasW) + 0.02)) : Math.max(0.04, maxLineW / Math.max(1, canvasW));
+      const normH = Math.max(0.035, (lines.length * fSize * 1.28) / Math.max(1, canvasH));
+      minX = points[0][0];
+      minY = points[0][1];
+      maxX = Math.min(1, minX + normW);
+      maxY = Math.min(1, minY + normH);
+    }
+  }
+
   return { minX, maxX, minY, maxY, bw: maxX - minX, bh: maxY - minY };
+}
+
+export function getItemsUnionBounds(items, canvasW = 900, canvasH = 520, zoom = 1) {
+  if (!items || !items.length) return null;
+  let minX = 1, maxX = 0, minY = 1, maxY = 0;
+  for (const it of items) {
+    if (it.kind === 'fill_bg') continue;
+    const b = getStrokeBounds(it.points, it, canvasW, canvasH, zoom);
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  if (minX > maxX) return null;
+  const pad = 0.008;
+  minX = Math.max(0, minX - pad);
+  minY = Math.max(0, minY - pad);
+  maxX = Math.min(1, maxX + pad);
+  maxY = Math.min(1, maxY + pad);
+  return { minX, maxX, minY, maxY, bw: Math.max(0.02, maxX - minX), bh: Math.max(0.02, maxY - minY) };
+}
+
+function pointInPolygonNorm(pt, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1];
+    const xj = poly[j][0], yj = poly[j][1];
+    const intersect = (yi > pt[1]) !== (yj > pt[1]) &&
+      pt[0] < ((xj - xi) * (pt[1] - yi)) / ((yj - yi) || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+export function selectStrokesInRect(strokes, rect, canvasW, canvasH, zoom) {
+  const [rx1, ry1, rx2, ry2] = rect;
+  const minRX = Math.min(rx1, rx2);
+  const maxRX = Math.max(rx1, rx2);
+  const minRY = Math.min(ry1, ry2);
+  const maxRY = Math.max(ry1, ry2);
+
+  return (strokes || [])
+    .filter((it) => it.kind !== 'fill_bg' && it.tool !== 'eraser')
+    .filter((it) => {
+      const b = getStrokeBounds(it.points, it, canvasW, canvasH, zoom);
+      const overlaps = b.maxX >= minRX && b.minX <= maxRX && b.maxY >= minRY && b.minY <= maxRY;
+      if (!overlaps) return false;
+      if (it.points && it.points.length > 2 && it.kind === 'stroke') {
+        return it.points.some((p) => p[0] >= minRX && p[0] <= maxRX && p[1] >= minRY && p[1] <= maxRY);
+      }
+      return true;
+    })
+    .map((it) => it.id);
+}
+
+export function selectStrokesInLasso(strokes, lassoPts, canvasW, canvasH, zoom) {
+  if (!lassoPts || lassoPts.length < 3) return [];
+  return (strokes || [])
+    .filter((it) => it.kind !== 'fill_bg' && it.tool !== 'eraser')
+    .filter((it) => {
+      if (it.points && it.points.length > 2 && it.kind === 'stroke') {
+        return it.points.some((p) => pointInPolygonNorm(p, lassoPts));
+      }
+      const b = getStrokeBounds(it.points, it, canvasW, canvasH, zoom);
+      const cx = (b.minX + b.maxX) / 2;
+      const cy = (b.minY + b.maxY) / 2;
+      return pointInPolygonNorm([cx, cy], lassoPts) ||
+        pointInPolygonNorm([b.minX, b.minY], lassoPts) ||
+        pointInPolygonNorm([b.maxX, b.maxY], lassoPts);
+    })
+    .map((it) => it.id);
+}
+
+export function transformSelectedItems(items, oldBox, newBox) {
+  const ow = Math.max(0.01, oldBox.bw);
+  const oh = Math.max(0.01, oldBox.bh);
+  const nw = Math.max(0.015, newBox.maxX - newBox.minX);
+  const nh = Math.max(0.015, newBox.maxY - newBox.minY);
+  const scaleAvg = (nw / ow + nh / oh) / 2;
+
+  return items.map((it) => {
+    const newPts = (it.points || []).map((p) => [
+      Number(Math.max(0, Math.min(1, newBox.minX + ((p[0] - oldBox.minX) / ow) * nw)).toFixed(4)),
+      Number(Math.max(0, Math.min(1, newBox.minY + ((p[1] - oldBox.minY) / oh) * nh)).toFixed(4)),
+    ]);
+    const next = { ...it, points: newPts };
+    if (it.fontSize) {
+      next.fontSize = Math.max(10, Math.min(120, Math.round(it.fontSize * scaleAvg)));
+    }
+    if (it.maxWidth) {
+      next.maxWidth = Number((it.maxWidth * (nw / ow)).toFixed(4));
+    }
+    if (it.width) {
+      next.width = Math.max(1, Math.min(36, Number((it.width * scaleAvg).toFixed(1))));
+    }
+    return next;
+  });
+}
+
+export function rotateItemsAroundBox(items, box, degrees = 90) {
+  const cx = (box.minX + box.maxX) / 2;
+  const cy = (box.minY + box.maxY) / 2;
+  const rad = (degrees * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  return items.map((it) => ({
+    ...it,
+    points: (it.points || []).map(([x, y]) => {
+      const dx = x - cx;
+      const dy = y - cy;
+      return [
+        Number(Math.max(0, Math.min(1, cx + dx * cos - dy * sin)).toFixed(4)),
+        Number(Math.max(0, Math.min(1, cy + dx * sin + dy * cos)).toFixed(4)),
+      ];
+    }),
+  }));
+}
+
+export function flipItemsInBox(items, box, axis = 'h') {
+  return items.map((it) => ({
+    ...it,
+    points: (it.points || []).map(([x, y]) => [
+      axis === 'h' ? Number((box.minX + box.maxX - x).toFixed(4)) : x,
+      axis === 'v' ? Number((box.minY + box.maxY - y).toFixed(4)) : y,
+    ]),
+  }));
 }
 
 export function isHorizontalBarStroke(points) {
