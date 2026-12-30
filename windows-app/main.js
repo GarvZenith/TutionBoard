@@ -1,4 +1,5 @@
 const { app, BrowserWindow, ipcMain, session, desktopCapturer } = require('electron');
+const { spawn } = require('child_process');
 const express = require('express');
 const fs = require('fs');
 const http = require('http');
@@ -7,6 +8,7 @@ const path = require('path');
 const CLOUD_SERVER_URL = 'https://server-production-deed11e6.up.railway.app';
 
 let mainWindow = null;
+let speechProc = null;
 let hostedServer = null;
 let hostedInfo = null;
 let localUiBridge = null;
@@ -107,6 +109,7 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', async () => {
+  stopSpeechWorker();
   try {
     const { shutdownInkWorker } = resolveInkModule();
     shutdownInkWorker();
@@ -159,6 +162,52 @@ ipcMain.handle('ink:recognize', async (event, payload = {}) => {
   } catch {
     return '';
   }
+});
+
+function stopSpeechWorker() {
+  if (speechProc) {
+    try { speechProc.stdin.write('quit\n'); } catch {}
+    try { speechProc.kill(); } catch {}
+    speechProc = null;
+  }
+}
+
+ipcMain.handle('speech:start', async () => {
+  stopSpeechWorker();
+  const exePath = path.join(resolveServerDir(), 'ink', 'SpeechWorker.exe');
+  if (!fs.existsSync(exePath)) {
+    return { ok: false, error: 'Speech helper not found' };
+  }
+  try {
+    speechProc = spawn(exePath, [], { windowsHide: true });
+    let buf = '';
+    speechProc.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const clean = line.trim();
+        if (!clean) continue;
+        try {
+          const msg = JSON.parse(clean);
+          if (msg.type === 'result' && mainWindow) {
+            mainWindow.webContents.send('speech:result', { text: msg.text, isFinal: Boolean(msg.isFinal) });
+          } else if (msg.type === 'error' && mainWindow) {
+            mainWindow.webContents.send('speech:error', msg.error || 'Speech error');
+          }
+        } catch {}
+      }
+    });
+    speechProc.on('exit', () => { speechProc = null; });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('speech:stop', async () => {
+  stopSpeechWorker();
+  return { ok: true };
 });
 
 ipcMain.handle('app:open-classroom', async (event, targetUrl) => {

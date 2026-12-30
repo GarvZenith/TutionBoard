@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { BotAvatar } from 'bot-avatars';
 import {
   Mic, MicOff, Video, Monitor, Maximize2, Hand, VolumeX, PenTool,
@@ -14,24 +14,49 @@ const VideoTile = memo(function VideoTile({
   onTeacherMute,
 }) {
   const videoRef = useRef(null);
+  const audioRef = useRef(null);
+  const [videoReady, setVideoReady] = useState(false);
+
   const isMicOn = participant.isLocal ? participant.micOn !== false && !participant.micMuted : !participant.micMuted;
   const isCamOn = participant.isLocal ? participant.camOn !== false && !participant.camOff : !participant.camOff;
-  const hasStream = participant.isLocal
-    ? Boolean(localStream && isCamOn && localStream.getVideoTracks().some((t) => t.enabled))
-    : Boolean(remoteStream && isCamOn);
-  const hasRelayImg = !hasStream && Boolean(relayFrameUrl && isCamOn);
 
+  const activeStream = participant.isLocal ? localStream : remoteStream;
+  const streamHasLiveVideo = Boolean(
+    activeStream && isCamOn && activeStream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled)
+  );
+  const hasRelayImg = Boolean(relayFrameUrl && isCamOn);
+
+  // Attach video stream and verify real non-empty decoded frame (prevents Android grey play button)
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    const stream = participant.isLocal ? localStream : remoteStream;
-    if (stream && el.srcObject !== stream) {
-      el.srcObject = stream;
-    }
-    if (stream) {
+    if (activeStream && streamHasLiveVideo) {
+      if (el.srcObject !== activeStream) {
+        el.srcObject = activeStream;
+        setVideoReady(false);
+      }
       el.play?.().catch(() => {});
+    } else {
+      setVideoReady(false);
+      if (el.srcObject) el.srcObject = null;
     }
-  }, [participant.isLocal, localStream, remoteStream, hasStream]);
+  }, [activeStream, streamHasLiveVideo]);
+
+  // Attach dedicated audio element for every remote participant regardless of camera state
+  useEffect(() => {
+    const aud = audioRef.current;
+    if (!aud || participant.isLocal) return;
+    if (remoteStream && remoteStream.getAudioTracks().length > 0) {
+      if (aud.srcObject !== remoteStream) {
+        aud.srcObject = remoteStream;
+      }
+      aud.play?.().catch(() => {});
+    } else if (aud.srcObject) {
+      aud.srcObject = null;
+    }
+  }, [participant.isLocal, remoteStream]);
+
+  const showVideoTag = streamHasLiveVideo && videoReady;
 
   return (
     <div
@@ -39,26 +64,38 @@ const VideoTile = memo(function VideoTile({
       onClick={() => onExpand(participant)}
     >
       <div className="video-tile-inner">
-        {hasStream ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted={participant.isLocal || participant.role === 'local'}
-            className="video-media"
-          />
-        ) : hasRelayImg ? (
+        {!participant.isLocal ? (
+          <audio ref={audioRef} autoPlay playsInline style={{ display: 'none' }} />
+        ) : null}
+
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          onLoadedData={() => {
+            if (videoRef.current && videoRef.current.videoWidth > 0) setVideoReady(true);
+          }}
+          onPlaying={() => {
+            if (videoRef.current && videoRef.current.videoWidth > 0) setVideoReady(true);
+          }}
+          className={showVideoTag ? 'video-media' : 'video-media-hidden'}
+        />
+
+        {!showVideoTag && hasRelayImg ? (
           <img src={relayFrameUrl} alt={participant.name} className="video-media" />
-        ) : (
+        ) : null}
+
+        {!showVideoTag && !hasRelayImg ? (
           <div className="video-avatar-fallback">
             <BotAvatar
               type="clover"
               state="default"
-              size={42}
+              size={40}
               color={participant.role === 'teacher' ? '#3b82f6' : '#10b981'}
             />
           </div>
-        )}
+        ) : null}
 
         <div className="video-tile-overlay">
           <span className="tile-name">

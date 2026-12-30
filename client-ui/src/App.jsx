@@ -145,6 +145,7 @@ export default function App() {
 
   const localStreamRef = useRef(null);
   const localScreenStreamRef = useRef(null);
+  const localRelayVideoRef = useRef(null);
   const peersRef = useRef({});
   const pendingIceRef = useRef({});
   const relayTimerRef = useRef(null);
@@ -627,6 +628,18 @@ export default function App() {
     captionTimerRef.current = setTimeout(() => setActiveCaption(null), 5000);
   }, []);
 
+  // Keep local offscreen relay video synced with localStreamState
+  useEffect(() => {
+    const el = localRelayVideoRef.current;
+    if (!el) return;
+    if (localStreamState) {
+      el.srcObject = localStreamState;
+      el.play?.().catch(() => {});
+    } else if (el.srcObject) {
+      el.srcObject = null;
+    }
+  }, [localStreamState]);
+
   // WebRTC & Relay helpers
   const stopRelaySender = useCallback(() => {
     clearInterval(relayTimerRef.current);
@@ -645,13 +658,41 @@ export default function App() {
       const sock = socketRef.current;
       const stream = localStreamRef.current;
       if (!s.inClassroom || !sock || !s.camOn || !stream) return;
-      const vid = document.querySelector('.video-tile video');
+      const vid = localRelayVideoRef.current;
       if (!vid || vid.readyState < 2 || !vid.videoWidth) return;
       try {
         cctx.drawImage(vid, 0, 0, 240, 180);
         sock.emit('media:video-frame', { frame: capCanvas.toDataURL('image/jpeg', 0.55) });
       } catch {}
-    }, 360);
+    }, 280);
+  }, []);
+
+  const syncLocalTracksAndRenegotiate = useCallback(async () => {
+    const stream = localStreamRef.current;
+    const sock = socketRef.current;
+    if (!stream || !sock) return;
+
+    for (const [remoteSid, pc] of Object.entries(peersRef.current)) {
+      try {
+        const senders = pc.getSenders();
+        for (const track of stream.getTracks()) {
+          const existing = senders.find((s) => s.track && s.track.kind === track.kind)
+            || senders.find((s) => !s.track && pc.getTransceivers().some((t) => t.sender === s && t.receiver.track?.kind === track.kind));
+          if (existing) {
+            await existing.replaceTrack(track);
+            const tr = pc.getTransceivers().find((t) => t.sender === existing);
+            if (tr && tr.direction === 'recvonly') tr.direction = 'sendrecv';
+          } else {
+            pc.addTrack(track, stream);
+          }
+        }
+        if (pc.signalingState === 'stable') {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sock.emit('webrtc:offer', { targetSocketId: remoteSid, sdp: pc.localDescription });
+        }
+      } catch {}
+    }
   }, []);
 
   const closePeer = useCallback((sid) => {
@@ -692,16 +733,19 @@ export default function App() {
     };
 
     pc.ontrack = (evt) => {
-      const [stream] = evt.streams;
+      let [stream] = evt.streams;
+      if (!stream && evt.track) {
+        stream = new MediaStream([evt.track]);
+      }
       if (stream) {
-        setRemoteStreams((prev) => ({ ...prev, [remoteSid]: stream }));
+        setRemoteStreams((prev) => ({ ...prev, [remoteSid]: new MediaStream(stream.getTracks()) }));
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (['failed', 'disconnected'].includes(pc.connectionState) && stateRef.current.camOn) {
+      if (['failed', 'disconnected'].includes(pc.connectionState)) {
         socketRef.current?.emit('media:request-relay', { targetSocketId: remoteSid });
-        startRelaySender();
+        if (stateRef.current.camOn) startRelaySender();
       }
     };
 
@@ -720,42 +764,50 @@ export default function App() {
   }, [getOrCreatePeer]);
 
   const initLocalMedia = useCallback(async (withMic, withCam, mode = 'user') => {
-    if (!navigator.mediaDevices?.getUserMedia) {
+    if (!navigator.mediaDevices?.getUserMedia || (!withMic && !withCam)) {
       setMicOn(false);
       setCamOn(false);
       return { micOn: false, camOn: false };
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: withMic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false,
-        video: withCam ? { width: { ideal: 480 }, height: { ideal: 360 }, facingMode: mode } : false,
+    const attempts = [];
+    if (withMic && withCam) {
+      attempts.push({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: { width: { ideal: 480 }, height: { ideal: 360 }, facingMode: mode },
       });
-      localStreamRef.current = stream;
-      setLocalStreamState(stream);
-      const hasAudio = stream.getAudioTracks().length > 0 && withMic;
-      const hasVideo = stream.getVideoTracks().length > 0 && withCam;
-      stream.getAudioTracks().forEach((t) => { t.enabled = hasAudio; });
-      stream.getVideoTracks().forEach((t) => { t.enabled = hasVideo; });
-      setMicOn(hasAudio);
-      setCamOn(hasVideo);
-      if (hasVideo) startRelaySender();
-      return { micOn: hasAudio, camOn: hasVideo };
-    } catch {
-      if (withMic && withCam) {
-        try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          localStreamRef.current = audioOnly;
-          setLocalStreamState(audioOnly);
-          setMicOn(true);
-          setCamOn(false);
-          return { micOn: true, camOn: false };
-        } catch {}
-      }
-      setMicOn(false);
-      setCamOn(false);
-      return { micOn: false, camOn: false };
+      attempts.push({ audio: true, video: { facingMode: mode } });
+      attempts.push({ audio: true, video: true });
+      attempts.push({ audio: true, video: false });
+      attempts.push({ audio: false, video: true });
+    } else if (withMic) {
+      attempts.push({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
+      attempts.push({ audio: true, video: false });
+    } else if (withCam) {
+      attempts.push({ audio: false, video: { width: { ideal: 480 }, height: { ideal: 360 }, facingMode: mode } });
+      attempts.push({ audio: false, video: true });
     }
-  }, [startRelaySender]);
+
+    for (const constraints of attempts) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        localStreamRef.current = stream;
+        setLocalStreamState(stream);
+        const hasAudio = stream.getAudioTracks().length > 0 && withMic;
+        const hasVideo = stream.getVideoTracks().length > 0 && withCam;
+        stream.getAudioTracks().forEach((t) => { t.enabled = hasAudio; });
+        stream.getVideoTracks().forEach((t) => { t.enabled = hasVideo; });
+        setMicOn(hasAudio);
+        setCamOn(hasVideo);
+        if (hasVideo) startRelaySender();
+        await syncLocalTracksAndRenegotiate();
+        return { micOn: hasAudio, camOn: hasVideo };
+      } catch {}
+    }
+
+    setMicOn(false);
+    setCamOn(false);
+    return { micOn: false, camOn: false };
+  }, [startRelaySender, syncLocalTracksAndRenegotiate]);
 
   // Socket.IO connection manager
   useEffect(() => {
@@ -951,6 +1003,9 @@ export default function App() {
     sock.on('webrtc:offer', async ({ fromSocketId, sdp }) => {
       const pc = getOrCreatePeer(fromSocketId);
       try {
+        if (pc.signalingState !== 'stable') {
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
         const list = pendingIceRef.current[fromSocketId] || [];
         delete pendingIceRef.current[fromSocketId];
@@ -1033,6 +1088,7 @@ export default function App() {
     (res.participants || []).forEach((p) => {
       if (p.socketId !== socketRef.current?.id) initiatePeer(p.socketId);
     });
+    socketRef.current?.emit('media:request-relay');
 
     setIsJoining(false);
     setInClassroom(true);
@@ -1128,7 +1184,7 @@ export default function App() {
     setDrawerTab(null);
   };
 
-  // Native Screen Share bridge callbacks
+  // Native Screen Share & Speech bridge callbacks
   useEffect(() => {
     window.onNativeScreenShareState = (active) => {
       setScreenSharing(Boolean(active));
@@ -1158,13 +1214,61 @@ export default function App() {
       displayCaption(cap);
       socketRef.current?.emit('caption:send', cap);
     };
-  }, [displayCaption]);
+    window.onNativeSpeechError = (errMsg) => {
+      setSttActive(false);
+      showToast(`Live Text: ${errMsg || 'Speech service unavailable'}`);
+    };
+
+    let unsubWinRes = null;
+    let unsubWinErr = null;
+    if (window.WindowsApp?.onSpeechResult) {
+      unsubWinRes = window.WindowsApp.onSpeechResult((data) => {
+        if (!data?.text || !stateRef.current.inClassroom) return;
+        const cap = {
+          text: data.text,
+          isFinal: Boolean(data.isFinal),
+          lang: 'en',
+          senderName: stateRef.current.userName,
+        };
+        displayCaption(cap);
+        socketRef.current?.emit('caption:send', cap);
+      });
+    }
+    if (window.WindowsApp?.onSpeechError) {
+      unsubWinErr = window.WindowsApp.onSpeechError((msg) => {
+        setSttActive(false);
+        showToast(`Live Text: ${msg || 'Speech error'}`);
+      });
+    }
+    return () => {
+      unsubWinRes?.();
+      unsubWinErr?.();
+    };
+  }, [displayCaption, showToast]);
 
   // AV Controls
   const toggleMic = async () => {
     const next = !micOn;
-    if (!localStreamRef.current && next) {
-      await initLocalMedia(true, camOn, facingMode);
+    if (next && (!localStreamRef.current || localStreamRef.current.getAudioTracks().length === 0)) {
+      try {
+        const audStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false,
+        });
+        const aTrack = audStream.getAudioTracks()[0];
+        if (!localStreamRef.current) {
+          localStreamRef.current = audStream;
+        } else {
+          localStreamRef.current.addTrack(aTrack);
+        }
+        setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+        await syncLocalTracksAndRenegotiate();
+      } catch {
+        showToast('Microphone permission denied');
+        setMicOn(false);
+        socketRef.current?.emit('media:state', { micMuted: true });
+        return;
+      }
     }
     localStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = next; });
     setMicOn(next);
@@ -1175,23 +1279,29 @@ export default function App() {
     const next = !camOn;
     if (next) {
       if (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0) {
-        try {
-          const vidStream = await navigator.mediaDevices.getUserMedia({
-            video: { width: { ideal: 480 }, height: { ideal: 360 }, facingMode },
-            audio: false,
-          });
-          const track = vidStream.getVideoTracks()[0];
-          if (!localStreamRef.current) {
-            localStreamRef.current = vidStream;
-          } else {
-            localStreamRef.current.addTrack(track);
-          }
-          setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
-          Object.values(peersRef.current).forEach((pc) => pc.addTrack(track, localStreamRef.current));
-        } catch {
-          showToast('Camera permission denied');
+        let vidStream = null;
+        for (const vc of [
+          { width: { ideal: 480 }, height: { ideal: 360 }, facingMode },
+          { facingMode },
+          true,
+        ]) {
+          try {
+            vidStream = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false });
+            break;
+          } catch {}
+        }
+        if (!vidStream || vidStream.getVideoTracks().length === 0) {
+          showToast('Camera unavailable or permission denied');
           return;
         }
+        const track = vidStream.getVideoTracks()[0];
+        if (!localStreamRef.current) {
+          localStreamRef.current = vidStream;
+        } else {
+          localStreamRef.current.addTrack(track);
+        }
+        setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+        await syncLocalTracksAndRenegotiate();
       } else {
         localStreamRef.current.getVideoTracks().forEach((t) => { t.enabled = true; });
       }
@@ -1219,11 +1329,7 @@ export default function App() {
       const merged = new MediaStream([...audioTracks, newTrack]);
       localStreamRef.current = merged;
       setLocalStreamState(merged);
-      Object.values(peersRef.current).forEach((pc) => {
-        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-        if (sender) sender.replaceTrack(newTrack);
-        else pc.addTrack(newTrack, merged);
-      });
+      await syncLocalTracksAndRenegotiate();
       showToast(nextMode === 'user' ? 'Front camera active' : 'Back camera active');
     } catch {
       showToast('Could not switch camera');
@@ -1293,9 +1399,10 @@ export default function App() {
     }
   };
 
-  const toggleStt = () => {
+  const toggleStt = async () => {
     if (sttActive) {
       if (window.NativeBridge?.stopSpeech) window.NativeBridge.stopSpeech();
+      if (window.WindowsApp?.stopSpeech) window.WindowsApp.stopSpeech();
       try { recognitionRef.current?.stop(); } catch {}
       setSttActive(false);
       return;
@@ -1304,7 +1411,17 @@ export default function App() {
     if (window.NativeBridge?.startSpeech) {
       window.NativeBridge.startSpeech(captionTarget === 'hi' ? 'hi-IN' : 'en-IN');
       setSttActive(true);
+      showToast('Listening for live captions...');
       return;
+    }
+
+    if (window.WindowsApp?.startSpeech) {
+      const res = await window.WindowsApp.startSpeech(captionTarget === 'hi' ? 'hi-IN' : 'en-US');
+      if (res?.ok) {
+        setSttActive(true);
+        showToast('Windows Live Speech active (speak clearly)');
+        return;
+      }
     }
 
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1330,6 +1447,10 @@ export default function App() {
         displayCaption(cap);
         socketRef.current?.emit('caption:send', cap);
       }
+    };
+    rec.onerror = (evt) => {
+      setSttActive(false);
+      showToast(`Live Text error: ${evt?.error || 'mic unavailable'}`);
     };
     rec.onend = () => {
       if (stateRef.current.sttActive) {
@@ -1821,6 +1942,13 @@ export default function App() {
 
   return (
     <div className="classroom-shell">
+      <video
+        ref={localRelayVideoRef}
+        muted
+        autoPlay
+        playsInline
+        style={{ position: 'fixed', width: 2, height: 2, opacity: 0, pointerEvents: 'none' }}
+      />
       <TopHeaderBar
         classTitle={classTitle}
         roomCode={roomCode}
@@ -1909,6 +2037,12 @@ export default function App() {
             onRotateSelection={handleRotateSelection}
             onFlipSelection={handleFlipSelection}
             onCropToSelection={handleCropToSelection}
+            color={color}
+            onSelectColor={setColor}
+            lineWidth={lineWidth}
+            onChangeWidth={setLineWidth}
+            opacity={opacity}
+            onChangeOpacity={setOpacity}
           />
 
           <div className={`boards-grid ${splitView ? 'split' : 'single'}`}>

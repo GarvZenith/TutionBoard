@@ -6,7 +6,7 @@ import {
   Eraser, CornerDownLeft, Sparkles, CircleDot, ChevronDown, Grid, Plus,
   BoxSelect, Lasso, CheckSquare, ArrowLeftRight, Eraser as TrashIcon,
   Crop, RotateCw, FlipHorizontal, FlipVertical, ChevronLeft, ChevronRight,
-  Check,
+  Check, Palette,
 } from 'lucide-react';
 import {
   BRUSH_LIST,
@@ -40,8 +40,14 @@ export function TopPaintDock({
   onRotateSelection,
   onFlipSelection,
   onCropToSelection,
+  color,
+  onSelectColor,
+  lineWidth,
+  onChangeWidth,
+  opacity,
+  onChangeOpacity,
 }) {
-  const [popover, setPopover] = useState(null); // 'select' | 'brushes' | 'shapes' | null
+  const [popover, setPopover] = useState(null); // 'select' | 'brushes' | 'shapes' | 'palette' | null
   const dockRef = useRef(null);
 
   useEffect(() => {
@@ -410,6 +416,86 @@ export function TopPaintDock({
           <Grid size={14} />
           <span>{TEMPLATE_LABELS[template] || template}</span>
         </motion.button>
+
+        {/* Compact Color, Size & Opacity dropdown for APK / small screens */}
+        <div className="dock-popover-anchor mobile-palette-anchor">
+          <button
+            type="button"
+            className={`dock-tool-btn ${popover === 'palette' ? 'active' : ''}`}
+            onClick={() => setPopover((p) => (p === 'palette' ? null : 'palette'))}
+            title="Colors, Brush Size & Opacity"
+          >
+            <span className="mini-color-circle" style={{ background: color }} />
+            <Palette size={14} />
+          </button>
+
+          <AnimatePresence>
+            {popover === 'palette' ? (
+              <motion.div
+                initial={{ opacity: 0, scale: 0.92, y: -6 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.92, y: -6 }}
+                transition={{ type: 'spring', stiffness: 500, damping: 32 }}
+                className="dock-popover mobile-palette-popover"
+                style={{ transformOrigin: 'top right' }}
+              >
+                <div className="popover-title">Color &amp; Brush</div>
+                <div className="mobile-swatch-grid">
+                  {[...PAINT_COLORS_ROW1, ...PAINT_COLORS_ROW2].map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      className={`paint-swatch ${color.toLowerCase() === hex.toLowerCase() ? 'active' : ''}`}
+                      style={{ background: hex }}
+                      onClick={() => {
+                        onSelectColor(hex);
+                        setPopover(null);
+                      }}
+                    />
+                  ))}
+                  <label className="color-wheel-btn mini-wheel" title="Custom Color">
+                    <span className="wheel-ring" />
+                    <Plus size={10} className="wheel-plus" />
+                    <input
+                      type="color"
+                      value={color}
+                      onChange={(e) => onSelectColor(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                <div className="vertical-sliders-row" style={{ marginTop: 8 }}>
+                  <div className="v-slider-col">
+                    <span className="slider-lbl">Sz {lineWidth}</span>
+                    <div className="v-range-wrap">
+                      <input
+                        type="range"
+                        min="1"
+                        max="32"
+                        value={lineWidth}
+                        onChange={(e) => onChangeWidth(Number(e.target.value))}
+                        className="vertical-slider"
+                      />
+                    </div>
+                  </div>
+                  <div className="v-slider-col">
+                    <span className="slider-lbl">Op {Math.round(opacity * 100)}%</span>
+                    <div className="v-range-wrap">
+                      <input
+                        type="range"
+                        min="15"
+                        max="100"
+                        value={Math.round(opacity * 100)}
+                        onChange={(e) => onChangeOpacity(Number(e.target.value) / 100)}
+                        className="vertical-slider"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        </div>
       </div>
     </div>
   );

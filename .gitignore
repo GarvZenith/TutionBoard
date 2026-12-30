@@ -13,8 +13,9 @@ android-app/app/build/
 android-app/local.properties
 *.iml
 
-# Compiled Windows Ink helper (source InkWorker.cs is tracked)
+# Compiled Windows Ink & Speech helpers (sources .cs are tracked)
 server/ink/InkWorker.exe
+server/ink/SpeechWorker.exe
 
 # Logs & OS files
 *.log
