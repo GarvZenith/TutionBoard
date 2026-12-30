@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { VoiceBeam } from 'voice-glow';
 import { Liquid } from 'liquid-gooey';
@@ -7,7 +7,7 @@ import {
   PhoneOff, Speech, Captions, Hand, Users, MessageSquare, Heart,
 } from 'lucide-react';
 
-export function BottomDock({
+export const BottomDock = memo(function BottomDock({
   micOn,
   onToggleMic,
   camOn,
@@ -94,25 +94,36 @@ export function BottomDock({
 
       <footer className="bottom-dock-wrap">
         <div className="glass-pill-dock">
-          <VoiceBeam
-            type="pill"
-            look="glow"
-            colorVariant="ocean"
-            theme={theme === 'dark' ? 'dark' : 'light'}
-            stream={micOn ? localStream : null}
-            scale={0.45}
-          >
-            <motion.button
-              type="button"
-              whileTap={{ scaleX: 1.12, scaleY: 0.88 }}
-              className={`dock-av-btn ${micOn ? 'on' : 'muted'}`}
-              onClick={onToggleMic}
-              title={micOn ? 'Mute Microphone' : 'Unmute Microphone'}
+          {micOn ? (
+            <VoiceBeam
+              type="pill"
+              look="glow"
+              colorVariant="ocean"
+              theme={theme === 'dark' ? 'dark' : 'light'}
+              stream={localStream}
+              scale={0.42}
             >
-              {micOn ? <Mic size={16} /> : <MicOff size={16} />}
-              <span>{micOn ? 'Mic' : 'Muted'}</span>
-            </motion.button>
-          </VoiceBeam>
+              <button
+                type="button"
+                className="dock-av-btn on"
+                onClick={onToggleMic}
+                title="Mute Microphone"
+              >
+                <Mic size={16} />
+                <span>Mic</span>
+              </button>
+            </VoiceBeam>
+          ) : (
+            <button
+              type="button"
+              className="dock-av-btn muted"
+              onClick={onToggleMic}
+              title="Unmute Microphone"
+            >
+              <MicOff size={16} />
+              <span>Muted</span>
+            </button>
+          )}
 
           <motion.button
             type="button"
@@ -167,25 +178,36 @@ export function BottomDock({
         </div>
 
         <div className="glass-pill-dock">
-          <VoiceBeam
-            type="pill"
-            look="dither"
-            colorVariant="sunset"
-            theme={theme === 'dark' ? 'dark' : 'light'}
-            level={sttActive ? 0.65 : 0}
-            scale={0.42}
-          >
-            <motion.button
+          {sttActive ? (
+            <VoiceBeam
+              type="pill"
+              look="dither"
+              colorVariant="sunset"
+              theme={theme === 'dark' ? 'dark' : 'light'}
+              level={0.65}
+              scale={0.42}
+            >
+              <button
+                type="button"
+                className="dock-av-btn stt-on"
+                onClick={onToggleStt}
+                title="Stop Live Speech-to-Text"
+              >
+                <Speech size={16} />
+                <span>Live Text</span>
+              </button>
+            </VoiceBeam>
+          ) : (
+            <button
               type="button"
-              whileTap={{ scaleX: 1.1, scaleY: 0.88 }}
-              className={`dock-av-btn ${sttActive ? 'stt-on' : ''}`}
+              className="dock-av-btn"
               onClick={onToggleStt}
               title="Live Speech-to-Text"
             >
               <Speech size={16} />
               <span>Live Text</span>
-            </motion.button>
-          </VoiceBeam>
+            </button>
+          )}
 
           <div className="cc-combo">
             <button
@@ -259,4 +281,4 @@ export function BottomDock({
       </footer>
     </>
   );
-}
+});

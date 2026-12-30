@@ -204,6 +204,40 @@ function createClassroomServer(options = {}) {
 
         let roomCode = sanitizeCode(payload.customCode);
         if (roomCode && rooms.has(roomCode)) {
+          const existing = rooms.get(roomCode);
+          if (existing.teacherClientId === clientId) {
+            if (existing.cleanupTimer) {
+              clearTimeout(existing.cleanupTimer);
+              existing.cleanupTimer = null;
+            }
+            const teacher = {
+              socketId: socket.id,
+              clientId,
+              name,
+              role: 'teacher',
+              handRaised: false,
+              micMuted: Boolean(payload.micMuted),
+              camOff: payload.camOff !== undefined ? Boolean(payload.camOff) : false,
+              canDrawOnTeacherBoard: true,
+              lastActiveAt: Date.now(),
+            };
+            existing.participants.set(socket.id, teacher);
+            currentRoomCode = roomCode;
+            socket.join(roomCode);
+            if (typeof ack === 'function') {
+              ack({
+                ok: true,
+                roomCode,
+                title: existing.title,
+                self: { ...teacher, boardId: 'teacher' },
+                participants: serializeParticipants(existing),
+                boards: serializeBoardsMeta(existing),
+                spotlightBoardId: existing.spotlightBoardId,
+                messages: existing.messages,
+              });
+            }
+            return;
+          }
           if (typeof ack === 'function') {
             ack({ ok: false, error: `Class code "${roomCode}" is already active. Please choose another code or join it.` });
           }

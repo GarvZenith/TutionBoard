@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { io as socketIoClient } from 'socket.io-client';
 import { LobbyView } from './components/LobbyView';
 import { TopHeaderBar } from './components/TopHeaderBar';
 import { TopPaintDock, LeftPaintDock } from './components/PaintDocks';
@@ -100,7 +101,6 @@ export default function App() {
   const [lassoPoints, setLassoPoints] = useState(null);
   const [textDragRect, setTextDragRect] = useState(null);
   const [inlineTextBox, setInlineTextBox] = useState(null);
-  const [hoverCursor, setHoverCursor] = useState(null);
 
   // Media & Comms
   const [micOn, setMicOn] = useState(false);
@@ -720,7 +720,11 @@ export default function App() {
   }, [getOrCreatePeer]);
 
   const initLocalMedia = useCallback(async (withMic, withCam, mode = 'user') => {
-    if (!navigator.mediaDevices?.getUserMedia) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicOn(false);
+      setCamOn(false);
+      return { micOn: false, camOn: false };
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: withMic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false,
@@ -728,18 +732,28 @@ export default function App() {
       });
       localStreamRef.current = stream;
       setLocalStreamState(stream);
-      stream.getAudioTracks().forEach((t) => { t.enabled = withMic; });
-      stream.getVideoTracks().forEach((t) => { t.enabled = withCam; });
-      if (withCam) startRelaySender();
+      const hasAudio = stream.getAudioTracks().length > 0 && withMic;
+      const hasVideo = stream.getVideoTracks().length > 0 && withCam;
+      stream.getAudioTracks().forEach((t) => { t.enabled = hasAudio; });
+      stream.getVideoTracks().forEach((t) => { t.enabled = hasVideo; });
+      setMicOn(hasAudio);
+      setCamOn(hasVideo);
+      if (hasVideo) startRelaySender();
+      return { micOn: hasAudio, camOn: hasVideo };
     } catch {
       if (withMic && withCam) {
         try {
           const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
           localStreamRef.current = audioOnly;
           setLocalStreamState(audioOnly);
+          setMicOn(true);
           setCamOn(false);
+          return { micOn: true, camOn: false };
         } catch {}
       }
+      setMicOn(false);
+      setCamOn(false);
+      return { micOn: false, camOn: false };
     }
   }, [startRelaySender]);
 
@@ -753,17 +767,43 @@ export default function App() {
       .then(() => { if (active) setServerOnline(true); })
       .catch(() => { if (active) setServerOnline(false); });
 
-    if (typeof window.io !== 'function') return () => { active = false; };
-
-    const sock = window.io(url, {
+    const ioFactory = typeof window.io === 'function' ? window.io : socketIoClient;
+    const sock = ioFactory(url, {
       transports: ['websocket', 'polling'],
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1500,
+      reconnectionDelay: 1200,
     });
     socketRef.current = sock;
 
     sock.on('connect', () => {
       setServerOnline(true);
+      const s = stateRef.current;
+      if (s.inClassroom && s.roomCode) {
+        sock.emit(
+          'room:join',
+          {
+            roomCode: s.roomCode,
+            name: s.userName || 'User',
+            clientId: clientIdRef.current,
+            role: s.role,
+            micMuted: !s.micOn,
+            camOff: !s.camOn,
+          },
+          (res) => {
+            if (res?.ok) {
+              setParticipants(res.participants || []);
+              if (res.boards) {
+                Object.entries(res.boards).forEach(([id, d]) => {
+                  const loc = ensureBoard(id);
+                  loc.strokes = Array.isArray(d?.strokes) ? d.strokes : [];
+                  if (d?.template) loc.template = d.template;
+                });
+                renderBoth();
+              }
+            }
+          }
+        );
+      }
     });
 
     sock.on('disconnect', () => {
@@ -984,10 +1024,11 @@ export default function App() {
       setSelectedStudentBoardId(`student:${clientIdRef.current}`);
     }
 
-    setMicOn(Boolean(initMic));
-    setCamOn(Boolean(initCam));
-    await initLocalMedia(initMic, initCam, stateRef.current.facingMode);
-    socketRef.current?.emit('media:state', { micMuted: !initMic, camOff: !initCam });
+    const mediaRes = await initLocalMedia(initMic, initCam, stateRef.current.facingMode);
+    socketRef.current?.emit('media:state', {
+      micMuted: !(mediaRes?.micOn),
+      camOff: !(mediaRes?.camOn),
+    });
 
     (res.participants || []).forEach((p) => {
       if (p.socketId !== socketRef.current?.id) initiatePeer(p.socketId);
@@ -1622,15 +1663,11 @@ export default function App() {
       },
 
       onPointerMove: (e) => {
-        const canvas = e.currentTarget;
-        const boardId = getBoardIdFn();
-        const pt = getNorm(canvas, e);
-        if (e.pointerType !== 'touch') {
-          setHoverCursor({ boardId, xPct: pt[0] * 100, yPct: pt[1] * 100 });
-        }
-
         const op = activeCanvasStrokeRef.current;
         if (!op || twoFingerRef.current.active) return;
+        const canvas = e.currentTarget;
+        const boardId = op.boardId;
+        const pt = getNorm(canvas, e);
 
         if (op.mode === 'select_rect') {
           op.x2 = pt[0];
@@ -1739,7 +1776,6 @@ export default function App() {
         }
       },
 
-      onPointerLeave: () => setHoverCursor(null),
       onDoubleClick: () => {
         if (stateRef.current.selectionState) {
           clearSelection();
@@ -1748,8 +1784,8 @@ export default function App() {
     };
   };
 
-  const teacherHandlers = attachCanvasHandlers(() => 'teacher');
-  const studentHandlers = attachCanvasHandlers(getStudentBoardId);
+  const teacherHandlers = useMemo(() => attachCanvasHandlers(() => 'teacher'), []);
+  const studentHandlers = useMemo(() => attachCanvasHandlers(getStudentBoardId), [getStudentBoardId]);
 
   const studentParticipants = participants.filter((p) => p.role !== 'teacher');
   const activeStudentObj = participants.find((p) => `student:${p.clientId}` === getStudentBoardId());
@@ -1913,9 +1949,6 @@ export default function App() {
                     onDeleteSelection={handleDeleteSelection}
                     onClearSelection={clearSelection}
                     textColor={color}
-                    hoverCursor={hoverCursor}
-                    tool={tool}
-                    lineWidth={lineWidth}
                   />
                 </div>
               </section>
@@ -1982,9 +2015,6 @@ export default function App() {
                     onDeleteSelection={handleDeleteSelection}
                     onClearSelection={clearSelection}
                     textColor={color}
-                    hoverCursor={hoverCursor}
-                    tool={tool}
-                    lineWidth={lineWidth}
                   />
                 </div>
               </section>

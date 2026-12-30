@@ -21,9 +21,6 @@ export function BoardOverlay({
   onDeleteSelection,
   onClearSelection,
   textColor,
-  hoverCursor,
-  tool,
-  lineWidth,
 }) {
   const textareaRef = useRef(null);
   const [boxDragOrigin, setBoxDragOrigin] = useState(null);
@@ -41,19 +38,6 @@ export function BoardOverlay({
 
   return (
     <div className="board-overlay-layer">
-      {/* Live hover cursor indicator visible in both Light & Dark themes */}
-      {hoverCursor && hoverCursor.boardId === boardId && !isInlineHere ? (
-        <div
-          className={`high-contrast-cursor ${tool === 'eraser' ? 'eraser' : ''}`}
-          style={{
-            left: `${hoverCursor.xPct}%`,
-            top: `${hoverCursor.yPct}%`,
-            width: tool === 'eraser' ? Math.max(18, lineWidth * 3.2) : Math.max(10, lineWidth + 6),
-            height: tool === 'eraser' ? Math.max(18, lineWidth * 3.2) : Math.max(10, lineWidth + 6),
-          }}
-        />
-      ) : null}
-
       {/* Rectangle Selection or Text Box Drag Marquee */}
       {(marqueeRect && marqueeRect.boardId === boardId) || (textDragRect && textDragRect.boardId === boardId) ? (
         (() => {

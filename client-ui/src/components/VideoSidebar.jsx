@@ -1,19 +1,15 @@
-import { useEffect, useRef } from 'react';
-import { motion } from 'framer-motion';
+import { memo, useEffect, useRef } from 'react';
 import { BotAvatar } from 'bot-avatars';
-import { VoiceBeam } from 'voice-glow';
 import {
   Mic, MicOff, Video, Monitor, Maximize2, Hand, VolumeX, PenTool,
 } from 'lucide-react';
 
-function VideoTile({
+const VideoTile = memo(function VideoTile({
   participant,
   isTeacherLocal,
   localStream,
   remoteStream,
   relayFrameUrl,
-  localMicStream,
-  theme,
   onExpand,
   onTeacherMute,
 }) {
@@ -21,7 +17,7 @@ function VideoTile({
   const isMicOn = participant.isLocal ? participant.micOn !== false && !participant.micMuted : !participant.micMuted;
   const isCamOn = participant.isLocal ? participant.camOn !== false && !participant.camOff : !participant.camOff;
   const hasStream = participant.isLocal
-    ? Boolean(localStream && isCamOn)
+    ? Boolean(localStream && isCamOn && localStream.getVideoTracks().some((t) => t.enabled))
     : Boolean(remoteStream && isCamOn);
   const hasRelayImg = !hasStream && Boolean(relayFrameUrl && isCamOn);
 
@@ -38,92 +34,78 @@ function VideoTile({
   }, [participant.isLocal, localStream, remoteStream, hasStream]);
 
   return (
-    <motion.div
-      className={`video-tile ${participant.handRaised ? 'hand-raised' : ''}`}
-      whileHover={{ scale: 1.02, rotateY: 2, rotateX: -1 }}
-      transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+    <div
+      className={`video-tile ${participant.handRaised ? 'hand-raised' : ''} ${isMicOn ? 'speaking-ring' : ''}`}
       onClick={() => onExpand(participant)}
     >
-      <VoiceBeam
-        type="pill"
-        look="glow"
-        colorVariant={participant.role === 'teacher' ? 'ocean' : 'forest'}
-        theme={theme === 'dark' ? 'dark' : 'light'}
-        stream={participant.isLocal && isMicOn ? localMicStream : null}
-        level={!participant.isLocal && isMicOn ? 0.32 : 0}
-        scale={0.65}
-        style={{ width: '100%', height: '100%', borderRadius: 12 }}
-      >
-        <div className="video-tile-inner">
-          {hasStream ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted={participant.isLocal || participant.role === 'local'}
-              className="video-media"
+      <div className="video-tile-inner">
+        {hasStream ? (
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted={participant.isLocal || participant.role === 'local'}
+            className="video-media"
+          />
+        ) : hasRelayImg ? (
+          <img src={relayFrameUrl} alt={participant.name} className="video-media" />
+        ) : (
+          <div className="video-avatar-fallback">
+            <BotAvatar
+              type="clover"
+              state="default"
+              size={42}
+              color={participant.role === 'teacher' ? '#3b82f6' : '#10b981'}
             />
-          ) : hasRelayImg ? (
-            <img src={relayFrameUrl} alt={participant.name} className="video-media" />
-          ) : (
-            <div className="video-avatar-fallback">
-              <BotAvatar
-                type="clover"
-                state={isMicOn ? 'working' : 'default'}
-                size={42}
-                color={participant.role === 'teacher' ? '#3b82f6' : '#10b981'}
-              />
-            </div>
-          )}
-
-          <div className="video-tile-overlay">
-            <span className="tile-name">
-              {participant.name}
-              {participant.role === 'teacher' ? ' (Host)' : ''}
-            </span>
-            <div className="tile-badges">
-              {participant.handRaised ? (
-                <span className="tile-chip warn" title="Hand Raised">
-                  <Hand size={11} />
-                </span>
-              ) : null}
-              {participant.canDrawOnTeacherBoard ? (
-                <span className="tile-chip info" title="Can draw on Teacher Board">
-                  <PenTool size={11} />
-                </span>
-              ) : null}
-              <span className={`tile-chip ${isMicOn ? 'on' : 'off'}`}>
-                {isMicOn ? <Mic size={11} /> : <MicOff size={11} />}
-              </span>
-            </div>
           </div>
+        )}
 
-          {isTeacherLocal && !participant.isLocal && isMicOn ? (
-            <button
-              type="button"
-              className="tile-mute-btn"
-              title="Mute Student"
-              onClick={(e) => {
-                e.stopPropagation();
-                onTeacherMute(participant.socketId);
-              }}
-            >
-              <VolumeX size={12} />
-            </button>
-          ) : null}
+        <div className="video-tile-overlay">
+          <span className="tile-name">
+            {participant.name}
+            {participant.role === 'teacher' ? ' (Host)' : ''}
+          </span>
+          <div className="tile-badges">
+            {participant.handRaised ? (
+              <span className="tile-chip warn" title="Hand Raised">
+                <Hand size={11} />
+              </span>
+            ) : null}
+            {participant.canDrawOnTeacherBoard ? (
+              <span className="tile-chip info" title="Can draw on Teacher Board">
+                <PenTool size={11} />
+              </span>
+            ) : null}
+            <span className={`tile-chip ${isMicOn ? 'on' : 'off'}`}>
+              {isMicOn ? <Mic size={11} /> : <MicOff size={11} />}
+            </span>
+          </div>
         </div>
-      </VoiceBeam>
-    </motion.div>
-  );
-}
 
-export function VideoSidebar({
+        {isTeacherLocal && !participant.isLocal && isMicOn ? (
+          <button
+            type="button"
+            className="tile-mute-btn"
+            title="Mute Student"
+            onClick={(e) => {
+              e.stopPropagation();
+              onTeacherMute(participant.socketId);
+            }}
+          >
+            <VolumeX size={12} />
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+});
+
+export const VideoSidebar = memo(function VideoSidebar({
   participants,
   localParticipant,
   localStream,
   remoteStreams,
   relayFrames,
-  theme,
   onExpandParticipant,
   onTeacherMute,
   screenShareInfo,
@@ -172,8 +154,6 @@ export function VideoSidebar({
             localStream={localStream}
             remoteStream={remoteStreams[p.socketId]}
             relayFrameUrl={relayFrames[p.socketId]}
-            localMicStream={!localParticipant?.micMuted ? localStream : null}
-            theme={theme}
             onExpand={onExpandParticipant}
             onTeacherMute={onTeacherMute}
           />
@@ -181,10 +161,8 @@ export function VideoSidebar({
       </div>
 
       {screenShareInfo?.active ? (
-        <motion.div
+        <div
           id="screenShareCard"
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
           className="screen-share-card"
           onClick={onExpandScreenShare}
         >
@@ -205,8 +183,8 @@ export function VideoSidebar({
               <div className="screen-waiting">Waiting for screen frame...</div>
             )}
           </div>
-        </motion.div>
+        </div>
       ) : null}
     </aside>
   );
-}
+});
