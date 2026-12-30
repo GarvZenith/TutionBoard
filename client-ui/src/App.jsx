@@ -1,0 +1,1571 @@
+import { useEffect, useRef, useState, useCallback } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { LobbyView } from './components/LobbyView';
+import { TopHeaderBar } from './components/TopHeaderBar';
+import { TopPaintDock, LeftPaintDock } from './components/PaintDocks';
+import { VideoSidebar } from './components/VideoSidebar';
+import { BottomDock } from './components/BottomDock';
+import {
+  TextEntryModal,
+  SettingsModal,
+  ExpandedMediaModal,
+  SideDrawer,
+} from './components/DrawersAndModals';
+import {
+  DEFAULT_CLOUD_URL,
+  BOARD_TEMPLATES,
+  SHAPE_KINDS,
+  detectDefaultServerUrl,
+  renderCanvasBoard,
+  detectSimpleShape,
+  isHorizontalBarStroke,
+  groupStrokesByRow,
+  splitRowIntoTokensWithSymbols,
+  renderStrokesCropDataUrl,
+  measureHandwrittenNormalizedWidth,
+  recognizeStrokesNativeOrCloud,
+} from './utils/canvasEngine';
+
+function getOrCreateClientId() {
+  let id = localStorage.getItem('tb_client_id');
+  if (!id) {
+    id = `c_${Math.random().toString(36).slice(2, 10)}`;
+    localStorage.setItem('tb_client_id', id);
+  }
+  return id;
+}
+
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
+
+export default function App() {
+  const clientIdRef = useRef(getOrCreateClientId());
+
+  const [theme, setTheme] = useState(() => localStorage.getItem('tb_theme') || 'dark');
+  const [serverUrl, setServerUrl] = useState(() => {
+    const detected = detectDefaultServerUrl();
+    const saved = (localStorage.getItem('tb_server_url') || '').trim();
+    if (saved && (saved.includes('192.168.') || saved.includes('localhost'))) {
+      localStorage.removeItem('tb_server_url');
+      return detected;
+    }
+    return saved || detected;
+  });
+  const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('tb_gemini_key') || '');
+
+  const [serverOnline, setServerOnline] = useState(false);
+  const [lobbyError, setLobbyError] = useState('');
+  const [isJoining, setIsJoining] = useState(false);
+  const [inClassroom, setInClassroom] = useState(false);
+
+  // Room & Participant state
+  const [roomCode, setRoomCode] = useState('');
+  const [classTitle, setClassTitle] = useState('');
+  const [role, setRole] = useState('teacher');
+  const [userName, setUserName] = useState('');
+  const [participants, setParticipants] = useState([]);
+  const [allowStudentDraw, setAllowStudentDraw] = useState(false);
+  const [spotlightBoardId, setSpotlightBoardId] = useState(null);
+
+  // Navigation & Board view
+  const [activeScreen, setActiveScreen] = useState('teacher'); // 'teacher' | 'student'
+  const [selectedStudentBoardId, setSelectedStudentBoardId] = useState(null);
+  const [splitView, setSplitView] = useState(() => window.innerWidth >= 1060);
+  const [zoom, setZoom] = useState(1);
+
+  // Paint tools
+  const [tool, setTool] = useState('pen');
+  const [brushType, setBrushType] = useState('brush');
+  const [color, setColor] = useState('#f8fafc');
+  const [lineWidth, setLineWidth] = useState(4);
+  const [opacity, setOpacity] = useState(1);
+  const [autoWrite, setAutoWrite] = useState(true);
+  const [autoShape, setAutoShape] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [activeTemplate, setActiveTemplate] = useState('dots');
+
+  // Media & Comms
+  const [micOn, setMicOn] = useState(false);
+  const [camOn, setCamOn] = useState(false);
+  const [facingMode, setFacingMode] = useState('user');
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [screenShareInfo, setScreenShareInfo] = useState({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+  const [sttActive, setSttActive] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(true);
+  const [captionTarget, setCaptionTarget] = useState(() => localStorage.getItem('tb_caption_target') || 'en');
+  const [activeCaption, setActiveCaption] = useState(null);
+  const [handRaised, setHandRaised] = useState(false);
+  const [remoteStreams, setRemoteStreams] = useState({});
+  const [relayFrames, setRelayFrames] = useState({});
+  const [localStreamState, setLocalStreamState] = useState(null);
+  const [localScreenStreamState, setLocalScreenStreamState] = useState(null);
+
+  // Modals / Drawers / Toasts / Reactions
+  const [drawerTab, setDrawerTab] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [textModal, setTextModal] = useState({ open: false, mode: 'text', anchor: [0.5, 0.5], boardId: null });
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [expandedMedia, setExpandedMedia] = useState(null);
+  const [toastMsg, setToastMsg] = useState('');
+  const [hearts, setHearts] = useState([]);
+
+  // High-frequency refs
+  const socketRef = useRef(null);
+  const boardsRef = useRef({});
+  const liveStrokeRef = useRef({});
+  const undoOwnerRef = useRef({});
+  const writeCursorsRef = useRef({});
+  const pendingMagicRef = useRef({ boardId: null, strokes: [], timer: null });
+
+  const teacherCanvasRef = useRef(null);
+  const studentCanvasRef = useRef(null);
+
+  const localStreamRef = useRef(null);
+  const localScreenStreamRef = useRef(null);
+  const peersRef = useRef({});
+  const pendingIceRef = useRef({});
+  const relayTimerRef = useRef(null);
+  const screenRelayTimerRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const captionTimerRef = useRef(null);
+  const toastTimerRef = useRef(null);
+
+  // Synced state refs for imperative handlers
+  const stateRef = useRef({});
+  stateRef.current = {
+    role,
+    userName,
+    roomCode,
+    inClassroom,
+    activeScreen,
+    selectedStudentBoardId,
+    splitView,
+    allowStudentDraw,
+    spotlightBoardId,
+    theme,
+    zoom,
+    tool,
+    brushType,
+    color,
+    lineWidth,
+    opacity,
+    autoWrite,
+    autoShape,
+    micOn,
+    camOn,
+    facingMode,
+    screenSharing,
+    sttActive,
+    captionTarget,
+    captionsEnabled,
+    serverUrl,
+    geminiApiKey,
+    drawerTab,
+  };
+
+  const showToast = useCallback((msg) => {
+    setToastMsg(msg);
+    clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMsg(''), 2600);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('tb_theme', theme);
+  }, [theme]);
+
+  const getStudentBoardId = useCallback(() => {
+    const s = stateRef.current;
+    if (s.role === 'teacher') {
+      return s.selectedStudentBoardId || `student:${clientIdRef.current}`;
+    }
+    if (s.spotlightBoardId && s.spotlightBoardId !== 'teacher') {
+      return s.spotlightBoardId;
+    }
+    return `student:${clientIdRef.current}`;
+  }, []);
+
+  const getActiveBoardId = useCallback(() => {
+    const s = stateRef.current;
+    if (s.activeScreen === 'teacher') return 'teacher';
+    return getStudentBoardId();
+  }, [getStudentBoardId]);
+
+  const ensureBoard = useCallback((boardId) => {
+    if (!boardsRef.current[boardId]) {
+      boardsRef.current[boardId] = { strokes: [], template: 'dots' };
+    }
+    return boardsRef.current[boardId];
+  }, []);
+
+  const renderBoardNow = useCallback((boardId) => {
+    const s = stateRef.current;
+    const tBoard = ensureBoard('teacher');
+    if (teacherCanvasRef.current && (boardId === 'teacher' || !boardId)) {
+      renderCanvasBoard(
+        teacherCanvasRef.current,
+        tBoard.strokes,
+        liveStrokeRef.current['teacher'] || null,
+        tBoard.template,
+        s.theme,
+        s.zoom
+      );
+    }
+    const sId = getStudentBoardId();
+    const sBoard = ensureBoard(sId);
+    if (studentCanvasRef.current && (boardId === sId || !boardId)) {
+      renderCanvasBoard(
+        studentCanvasRef.current,
+        sBoard.strokes,
+        liveStrokeRef.current[sId] || null,
+        sBoard.template,
+        s.theme,
+        s.zoom
+      );
+    }
+  }, [ensureBoard, getStudentBoardId]);
+
+  const renderBoth = useCallback(() => {
+    renderBoardNow('teacher');
+    renderBoardNow(getStudentBoardId());
+  }, [renderBoardNow, getStudentBoardId]);
+
+  useEffect(() => {
+    renderBoth();
+  }, [theme, zoom, activeScreen, splitView, selectedStudentBoardId, spotlightBoardId, inClassroom, renderBoth]);
+
+  useEffect(() => {
+    const onResize = () => renderBoth();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [renderBoth]);
+
+  // Spawn floating liquid heart
+  const spawnHeart = useCallback((senderName) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const offsetX = Math.round((Math.random() - 0.5) * 90);
+    setHearts((prev) => [...prev, { id, senderName: senderName || 'Class', offsetX }]);
+    setTimeout(() => {
+      setHearts((prev) => prev.filter((h) => h.id !== id));
+    }, 2000);
+  }, []);
+
+  // Caption display with auto-translation
+  const displayCaption = useCallback(async (cap) => {
+    const target = stateRef.current.captionTarget;
+    let text = cap.text || '';
+    if (target && target !== 'original' && target !== cap.lang && stateRef.current.serverUrl) {
+      try {
+        const resp = await fetch(`${stateRef.current.serverUrl}/api/translate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, target }),
+        });
+        const data = await resp.json();
+        if (data.ok && data.translatedText) text = data.translatedText;
+      } catch {}
+    }
+    setActiveCaption({ senderName: cap.senderName || 'Speaker', text });
+    clearTimeout(captionTimerRef.current);
+    captionTimerRef.current = setTimeout(() => setActiveCaption(null), 5000);
+  }, []);
+
+  // WebRTC & Relay helpers
+  const stopRelaySender = useCallback(() => {
+    clearInterval(relayTimerRef.current);
+    relayTimerRef.current = null;
+  }, []);
+
+  const startRelaySender = useCallback(() => {
+    if (relayTimerRef.current) return;
+    const capCanvas = document.createElement('canvas');
+    capCanvas.width = 240;
+    capCanvas.height = 180;
+    const cctx = capCanvas.getContext('2d');
+
+    relayTimerRef.current = setInterval(() => {
+      const s = stateRef.current;
+      const sock = socketRef.current;
+      const stream = localStreamRef.current;
+      if (!s.inClassroom || !sock || !s.camOn || !stream) return;
+      const vid = document.querySelector('.video-tile video');
+      if (!vid || vid.readyState < 2 || !vid.videoWidth) return;
+      try {
+        cctx.drawImage(vid, 0, 0, 240, 180);
+        sock.emit('media:video-frame', { dataUrl: capCanvas.toDataURL('image/jpeg', 0.55) });
+      } catch {}
+    }, 360);
+  }, []);
+
+  const closePeer = useCallback((sid) => {
+    const pc = peersRef.current[sid];
+    if (pc) {
+      try { pc.close(); } catch {}
+      delete peersRef.current[sid];
+    }
+    delete pendingIceRef.current[sid];
+    setRemoteStreams((prev) => {
+      if (!prev[sid]) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
+  }, []);
+
+  const closeAllPeers = useCallback(() => {
+    Object.keys(peersRef.current).forEach(closePeer);
+  }, [closePeer]);
+
+  const getOrCreatePeer = useCallback((remoteSid) => {
+    if (peersRef.current[remoteSid]) return peersRef.current[remoteSid];
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    peersRef.current[remoteSid] = pc;
+
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((tr) => pc.addTrack(tr, localStreamRef.current));
+    } else {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+    }
+
+    pc.onicecandidate = (evt) => {
+      if (evt.candidate && socketRef.current) {
+        socketRef.current.emit('webrtc:ice', { toSocketId: remoteSid, candidate: evt.candidate });
+      }
+    };
+
+    pc.ontrack = (evt) => {
+      const [stream] = evt.streams;
+      if (stream) {
+        setRemoteStreams((prev) => ({ ...prev, [remoteSid]: stream }));
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (['failed', 'disconnected'].includes(pc.connectionState) && stateRef.current.camOn) {
+        socketRef.current?.emit('media:request-relay', { targetSocketId: remoteSid });
+        startRelaySender();
+      }
+    };
+
+    return pc;
+  }, [startRelaySender]);
+
+  const initiatePeer = useCallback(async (remoteSid) => {
+    const mySid = socketRef.current?.id;
+    if (!mySid || !remoteSid || mySid === remoteSid || mySid > remoteSid) return;
+    const pc = getOrCreatePeer(remoteSid);
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socketRef.current?.emit('webrtc:offer', { toSocketId: remoteSid, sdp: pc.localDescription });
+    } catch {}
+  }, [getOrCreatePeer]);
+
+  const initLocalMedia = useCallback(async (withMic, withCam, mode = 'user') => {
+    if (!navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: withMic ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true } : false,
+        video: withCam ? { width: { ideal: 480 }, height: { ideal: 360 }, facingMode: mode } : false,
+      });
+      localStreamRef.current = stream;
+      setLocalStreamState(stream);
+      stream.getAudioTracks().forEach((t) => { t.enabled = withMic; });
+      stream.getVideoTracks().forEach((t) => { t.enabled = withCam; });
+      if (withCam) startRelaySender();
+    } catch {
+      if (withMic && withCam) {
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          localStreamRef.current = audioOnly;
+          setLocalStreamState(audioOnly);
+          setCamOn(false);
+        } catch {}
+      }
+    }
+  }, [startRelaySender]);
+
+  // Socket.IO connection manager
+  useEffect(() => {
+    let active = true;
+    const url = serverUrl || DEFAULT_CLOUD_URL;
+
+    fetch(`${url}/api/info`)
+      .then((r) => r.json())
+      .then(() => { if (active) setServerOnline(true); })
+      .catch(() => { if (active) setServerOnline(false); });
+
+    if (typeof window.io !== 'function') return () => { active = false; };
+
+    const sock = window.io(url, {
+      transports: ['websocket', 'polling'],
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1500,
+    });
+    socketRef.current = sock;
+
+    sock.on('connect', () => {
+      setServerOnline(true);
+    });
+
+    sock.on('disconnect', () => {
+      setServerOnline(false);
+    });
+
+    sock.on('room:participants-updated', (list) => {
+      setParticipants(list || []);
+      const s = stateRef.current;
+      if (s.role === 'teacher' && list?.length) {
+        const studentList = list.filter((p) => p.role !== 'teacher');
+        if (studentList.length > 0 && !s.selectedStudentBoardId) {
+          setSelectedStudentBoardId(`student:${studentList[0].clientId}`);
+        }
+      }
+    });
+
+    sock.on('room:participant-joined', ({ participant }) => {
+      if (participant?.socketId && participant.socketId !== sock.id) {
+        initiatePeer(participant.socketId);
+      }
+      showToast(`${participant?.name || 'Someone'} joined`);
+    });
+
+    sock.on('room:participant-left', ({ socketId }) => {
+      closePeer(socketId);
+      setRelayFrames((prev) => {
+        const next = { ...prev };
+        delete next[socketId];
+        return next;
+      });
+    });
+
+    sock.on('room:spotlight', ({ boardId }) => {
+      setSpotlightBoardId(boardId || null);
+      if (boardId) showToast('Teacher spotlighted a student board');
+    });
+
+    sock.on('media:force-mute', () => {
+      setMicOn(false);
+      localStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = false; });
+      sock.emit('media:state', { micOn: false });
+      showToast('Teacher muted your microphone');
+    });
+
+    sock.on('board:stroke-live', ({ boardId, stroke }) => {
+      if (!boardId || !stroke) return;
+      liveStrokeRef.current[boardId] = stroke;
+      renderBoardNow(boardId);
+    });
+
+    sock.on('board:stroke-commit', ({ boardId, stroke }) => {
+      if (!boardId || !stroke) return;
+      delete liveStrokeRef.current[boardId];
+      const b = ensureBoard(boardId);
+      if (!b.strokes.some((x) => x.id === stroke.id)) {
+        b.strokes.push(stroke);
+      }
+      renderBoardNow(boardId);
+    });
+
+    sock.on('board:sync', ({ boardId, strokes, template }) => {
+      if (!boardId) return;
+      delete liveStrokeRef.current[boardId];
+      const b = ensureBoard(boardId);
+      b.strokes = Array.isArray(strokes) ? strokes : [];
+      if (template) b.template = template;
+      if (boardId === getActiveBoardId()) {
+        setActiveTemplate(b.template);
+      }
+      renderBoardNow(boardId);
+    });
+
+    sock.on('board:template', ({ boardId, template }) => {
+      if (!boardId || !template) return;
+      const b = ensureBoard(boardId);
+      b.template = template;
+      if (boardId === getActiveBoardId()) setActiveTemplate(template);
+      renderBoardNow(boardId);
+    });
+
+    sock.on('board:reaction', ({ senderName }) => {
+      spawnHeart(senderName);
+    });
+
+    sock.on('chat:message', (msg) => {
+      setMessages((prev) => [...prev, msg]);
+      if (stateRef.current.drawerTab !== 'chat') {
+        setUnreadChat((n) => n + 1);
+      }
+    });
+
+    sock.on('caption:broadcast', (cap) => {
+      if (cap && cap.senderSocketId !== sock.id) {
+        displayCaption(cap);
+      }
+    });
+
+    sock.on('media:video-frame', ({ fromSocketId, dataUrl }) => {
+      if (!fromSocketId || !dataUrl) return;
+      setRelayFrames((prev) => ({ ...prev, [fromSocketId]: dataUrl }));
+    });
+
+    sock.on('media:request-relay', () => {
+      startRelaySender();
+    });
+
+    sock.on('media:screen-frame', ({ fromSocketId, senderName, active, dataUrl }) => {
+      if (fromSocketId === sock.id) return;
+      if (!active) {
+        setScreenShareInfo((prev) =>
+          prev.isLocal ? prev : { active: false, isLocal: false, senderName: '', frameUrl: '' }
+        );
+      } else {
+        setScreenShareInfo({
+          active: true,
+          isLocal: false,
+          senderName: senderName || 'Presenter',
+          frameUrl: dataUrl || '',
+        });
+      }
+    });
+
+    sock.on('webrtc:offer', async ({ fromSocketId, sdp }) => {
+      const pc = getOrCreatePeer(fromSocketId);
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        const list = pendingIceRef.current[fromSocketId] || [];
+        delete pendingIceRef.current[fromSocketId];
+        for (const c of list) await pc.addIceCandidate(new RTCIceCandidate(c));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sock.emit('webrtc:answer', { toSocketId: fromSocketId, sdp: pc.localDescription });
+      } catch {}
+    });
+
+    sock.on('webrtc:answer', async ({ fromSocketId, sdp }) => {
+      const pc = peersRef.current[fromSocketId];
+      if (!pc) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        const list = pendingIceRef.current[fromSocketId] || [];
+        delete pendingIceRef.current[fromSocketId];
+        for (const c of list) await pc.addIceCandidate(new RTCIceCandidate(c));
+      } catch {}
+    });
+
+    sock.on('webrtc:ice', async ({ fromSocketId, candidate }) => {
+      const pc = peersRef.current[fromSocketId];
+      if (!pc || !candidate) return;
+      if (pc.remoteDescription?.type) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
+      } else {
+        pendingIceRef.current[fromSocketId] = pendingIceRef.current[fromSocketId] || [];
+        pendingIceRef.current[fromSocketId].push(candidate);
+      }
+    });
+
+    return () => {
+      active = false;
+      closeAllPeers();
+      stopRelaySender();
+      sock.disconnect();
+    };
+  }, [serverUrl, closeAllPeers, closePeer, displayCaption, ensureBoard, getActiveBoardId, getOrCreatePeer, initiatePeer, renderBoardNow, showToast, spawnHeart, startRelaySender]);
+
+  // Enter Classroom handler
+  const handleEnterRoom = useCallback(async (res, { initMic, initCam }) => {
+    setRoomCode(res.code);
+    setClassTitle(res.title);
+    setRole(res.role);
+    setAllowStudentDraw(Boolean(res.allowStudentDraw));
+    setSpotlightBoardId(res.spotlightBoardId || null);
+    setParticipants(res.participants || []);
+    setMessages(res.messages || []);
+
+    boardsRef.current = {};
+    Object.entries(res.boards || {}).forEach(([id, data]) => {
+      boardsRef.current[id] = {
+        strokes: Array.isArray(data?.strokes) ? data.strokes : [],
+        template: data?.template || 'dots',
+      };
+    });
+
+    if (res.role === 'teacher') {
+      setActiveScreen('teacher');
+      const firstStudent = (res.participants || []).find((p) => p.role !== 'teacher');
+      setSelectedStudentBoardId(firstStudent ? `student:${firstStudent.clientId}` : null);
+    } else {
+      setActiveScreen('student');
+      setSelectedStudentBoardId(`student:${clientIdRef.current}`);
+    }
+
+    setMicOn(Boolean(initMic));
+    setCamOn(Boolean(initCam));
+    await initLocalMedia(initMic, initCam, stateRef.current.facingMode);
+    socketRef.current?.emit('media:state', { micOn: initMic, camOn: initCam });
+
+    (res.participants || []).forEach((p) => {
+      if (p.socketId !== socketRef.current?.id) initiatePeer(p.socketId);
+    });
+
+    setIsJoining(false);
+    setInClassroom(true);
+    setTimeout(renderBoth, 100);
+  }, [initLocalMedia, initiatePeer, renderBoth]);
+
+  const handleCreateClass = ({ teacherName, classTitle: title, customCode }, done) => {
+    setLobbyError('');
+    const name = teacherName.trim() || 'Teacher';
+    const sock = socketRef.current;
+    if (!sock || !sock.connected) {
+      setLobbyError('Connecting to cloud classroom server... try again in a second.');
+      done?.();
+      return;
+    }
+    setUserName(name);
+    setIsJoining(true);
+    sock.emit(
+      'room:create',
+      {
+        teacherName: name,
+        title: title.trim() || 'Live Class',
+        customCode: customCode.trim(),
+        clientId: clientIdRef.current,
+      },
+      (res) => {
+        done?.();
+        if (!res?.ok) {
+          setIsJoining(false);
+          setLobbyError(res?.error || 'Could not start class');
+          return;
+        }
+        handleEnterRoom(res, { initMic: true, initCam: true });
+      }
+    );
+  };
+
+  const handleJoinClass = ({ studentName, joinCode, joinMicOn, joinCamOn }, done) => {
+    setLobbyError('');
+    const name = studentName.trim() || 'Student';
+    const code = joinCode.trim().toUpperCase();
+    if (!code) {
+      setLobbyError('Please enter a Class Code');
+      done?.();
+      return;
+    }
+    const sock = socketRef.current;
+    if (!sock || !sock.connected) {
+      setLobbyError('Connecting to cloud classroom server... try again in a second.');
+      done?.();
+      return;
+    }
+    setUserName(name);
+    setIsJoining(true);
+    sock.emit(
+      'room:join',
+      { code, name, clientId: clientIdRef.current },
+      (res) => {
+        done?.();
+        if (!res?.ok) {
+          setIsJoining(false);
+          setLobbyError(res?.error || 'Invalid Class Code');
+          return;
+        }
+        handleEnterRoom(res, { initMic: joinMicOn, initCam: joinCamOn });
+      }
+    );
+  };
+
+  const handleLeaveClass = () => {
+    socketRef.current?.emit('room:leave');
+    closeAllPeers();
+    stopRelaySender();
+    clearInterval(screenRelayTimerRef.current);
+    localStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localStreamRef.current = null;
+    localScreenStreamRef.current = null;
+    setLocalStreamState(null);
+    setLocalScreenStreamState(null);
+    setScreenSharing(false);
+    setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+    if (sttActive) toggleStt();
+    setInClassroom(false);
+    setDrawerTab(null);
+  };
+
+  // Native Screen Share bridge callbacks
+  useEffect(() => {
+    window.onNativeScreenShareState = (active) => {
+      setScreenSharing(Boolean(active));
+      if (!active) {
+        socketRef.current?.emit('media:screen-frame', { active: false });
+        setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+      }
+    };
+    window.onNativeScreenFrame = (dataUrl) => {
+      if (!dataUrl || !stateRef.current.inClassroom) return;
+      socketRef.current?.emit('media:screen-frame', {
+        active: true,
+        senderName: stateRef.current.userName,
+        dataUrl,
+      });
+      setScreenShareInfo({
+        active: true,
+        isLocal: true,
+        senderName: stateRef.current.userName,
+        frameUrl: dataUrl,
+      });
+    };
+    window.onNativeSpeechResult = (text, isFinal) => {
+      if (!text || !stateRef.current.inClassroom) return;
+      const cap = {
+        text,
+        isFinal: Boolean(isFinal),
+        lang: stateRef.current.captionTarget === 'hi' ? 'hi' : 'en',
+        senderName: stateRef.current.userName,
+      };
+      displayCaption(cap);
+      socketRef.current?.emit('caption:send', cap);
+    };
+  }, [displayCaption]);
+
+  // AV Controls
+  const toggleMic = async () => {
+    const next = !micOn;
+    if (!localStreamRef.current && next) {
+      await initLocalMedia(true, camOn, facingMode);
+    }
+    localStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = next; });
+    setMicOn(next);
+    socketRef.current?.emit('media:state', { micOn: next });
+  };
+
+  const toggleCam = async () => {
+    const next = !camOn;
+    if (next) {
+      if (!localStreamRef.current || localStreamRef.current.getVideoTracks().length === 0) {
+        try {
+          const vidStream = await navigator.mediaDevices.getUserMedia({
+            video: { width: { ideal: 480 }, height: { ideal: 360 }, facingMode },
+            audio: false,
+          });
+          const track = vidStream.getVideoTracks()[0];
+          if (!localStreamRef.current) {
+            localStreamRef.current = vidStream;
+          } else {
+            localStreamRef.current.addTrack(track);
+          }
+          setLocalStreamState(new MediaStream(localStreamRef.current.getTracks()));
+          Object.values(peersRef.current).forEach((pc) => pc.addTrack(track, localStreamRef.current));
+        } catch {
+          showToast('Camera permission denied');
+          return;
+        }
+      } else {
+        localStreamRef.current.getVideoTracks().forEach((t) => { t.enabled = true; });
+      }
+      startRelaySender();
+    } else {
+      localStreamRef.current?.getVideoTracks().forEach((t) => { t.enabled = false; });
+      stopRelaySender();
+    }
+    setCamOn(next);
+    socketRef.current?.emit('media:state', { camOn: next });
+  };
+
+  const flipCamera = async () => {
+    const nextMode = facingMode === 'user' ? 'environment' : 'user';
+    setFacingMode(nextMode);
+    if (!camOn) return;
+    try {
+      localStreamRef.current?.getVideoTracks().forEach((t) => t.stop());
+      const vStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 480 }, height: { ideal: 360 }, facingMode: nextMode },
+        audio: false,
+      });
+      const newTrack = vStream.getVideoTracks()[0];
+      const audioTracks = localStreamRef.current ? localStreamRef.current.getAudioTracks() : [];
+      const merged = new MediaStream([...audioTracks, newTrack]);
+      localStreamRef.current = merged;
+      setLocalStreamState(merged);
+      Object.values(peersRef.current).forEach((pc) => {
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) sender.replaceTrack(newTrack);
+        else pc.addTrack(newTrack, merged);
+      });
+      showToast(nextMode === 'user' ? 'Front camera active' : 'Back camera active');
+    } catch {
+      showToast('Could not switch camera');
+    }
+  };
+
+  const toggleScreenShare = async () => {
+    if (screenSharing) {
+      if (window.NativeBridge?.stopScreenShare) window.NativeBridge.stopScreenShare();
+      clearInterval(screenRelayTimerRef.current);
+      localScreenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      localScreenStreamRef.current = null;
+      setLocalScreenStreamState(null);
+      setScreenSharing(false);
+      setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+      socketRef.current?.emit('media:screen-frame', { active: false });
+      return;
+    }
+
+    if (window.NativeBridge?.startScreenShare) {
+      window.NativeBridge.startScreenShare();
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast('Screen share is unavailable on this browser');
+      return;
+    }
+
+    try {
+      const sStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      localScreenStreamRef.current = sStream;
+      setLocalScreenStreamState(sStream);
+      setScreenSharing(true);
+      setScreenShareInfo({ active: true, isLocal: true, senderName: userName, frameUrl: '' });
+
+      const vid = document.createElement('video');
+      vid.srcObject = sStream;
+      vid.muted = true;
+      await vid.play().catch(() => {});
+
+      const sc = document.createElement('canvas');
+      sc.width = 720;
+      sc.height = 420;
+      const sctx = sc.getContext('2d');
+
+      clearInterval(screenRelayTimerRef.current);
+      screenRelayTimerRef.current = setInterval(() => {
+        if (!vid.videoWidth || !socketRef.current) return;
+        const aspect = vid.videoHeight / vid.videoWidth;
+        sc.height = Math.max(200, Math.round(720 * aspect));
+        sctx.drawImage(vid, 0, 0, sc.width, sc.height);
+        socketRef.current.emit('media:screen-frame', {
+          active: true,
+          senderName: stateRef.current.userName,
+          dataUrl: sc.toDataURL('image/jpeg', 0.65),
+        });
+      }, 450);
+
+      sStream.getVideoTracks()[0].onended = () => {
+        clearInterval(screenRelayTimerRef.current);
+        setScreenSharing(false);
+        setScreenShareInfo({ active: false, isLocal: false, senderName: '', frameUrl: '' });
+        socketRef.current?.emit('media:screen-frame', { active: false });
+      };
+    } catch {
+      showToast('Screen share cancelled');
+    }
+  };
+
+  const toggleStt = () => {
+    if (sttActive) {
+      if (window.NativeBridge?.stopSpeech) window.NativeBridge.stopSpeech();
+      try { recognitionRef.current?.stop(); } catch {}
+      setSttActive(false);
+      return;
+    }
+
+    if (window.NativeBridge?.startSpeech) {
+      window.NativeBridge.startSpeech(captionTarget === 'hi' ? 'hi-IN' : 'en-IN');
+      setSttActive(true);
+      return;
+    }
+
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      showToast('Speech recognition unavailable on this device');
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = captionTarget === 'hi' ? 'hi-IN' : 'en-IN';
+    rec.onresult = (evt) => {
+      const res = evt.results[evt.results.length - 1];
+      const text = res?.[0]?.transcript?.trim();
+      if (text) {
+        const cap = {
+          text,
+          isFinal: res.isFinal,
+          lang: captionTarget === 'hi' ? 'hi' : 'en',
+          senderName: stateRef.current.userName,
+        };
+        displayCaption(cap);
+        socketRef.current?.emit('caption:send', cap);
+      }
+    };
+    rec.onend = () => {
+      if (stateRef.current.sttActive) {
+        try { rec.start(); } catch {}
+      }
+    };
+    recognitionRef.current = rec;
+    try {
+      rec.start();
+      setSttActive(true);
+    } catch {
+      showToast('Could not start speech recognition');
+    }
+  };
+
+  // Board Permissions & Actions
+  const canDrawOn = (boardId) => {
+    const s = stateRef.current;
+    if (s.role === 'teacher') return true;
+    if (boardId === 'teacher') return s.allowStudentDraw;
+    return boardId === `student:${clientIdRef.current}`;
+  };
+
+  const performUndo = () => {
+    const boardId = getActiveBoardId();
+    const b = ensureBoard(boardId);
+    if (!b.strokes.length) return;
+    const owner = stateRef.current.role === 'teacher' ? null : clientIdRef.current;
+    for (let i = b.strokes.length - 1; i >= 0; i -= 1) {
+      if (!owner || b.strokes[i].authorClientId === owner) {
+        undoOwnerRef.current[boardId] = b.strokes[i].authorClientId;
+        b.strokes.splice(i, 1);
+        break;
+      }
+    }
+    renderBoardNow(boardId);
+    socketRef.current?.emit('board:undo', { boardId, authorClientId: owner });
+  };
+
+  const performRedo = () => {
+    const boardId = getActiveBoardId();
+    socketRef.current?.emit('board:redo', {
+      boardId,
+      authorClientId: stateRef.current.role === 'teacher' ? null : clientIdRef.current,
+    });
+  };
+
+  const performClear = () => {
+    const boardId = getActiveBoardId();
+    if (!canDrawOn(boardId)) {
+      showToast('Pen lock enabled on Teacher board');
+      return;
+    }
+    ensureBoard(boardId).strokes = [];
+    delete writeCursorsRef.current[boardId];
+    renderBoardNow(boardId);
+    socketRef.current?.emit('board:clear', { boardId });
+    showToast('Board cleared');
+  };
+
+  const cycleTemplate = () => {
+    const boardId = getActiveBoardId();
+    const b = ensureBoard(boardId);
+    const nextIdx = (BOARD_TEMPLATES.indexOf(b.template) + 1) % BOARD_TEMPLATES.length;
+    const nextTpl = BOARD_TEMPLATES[nextIdx];
+    b.template = nextTpl;
+    setActiveTemplate(nextTpl);
+    renderBoardNow(boardId);
+    socketRef.current?.emit('board:template', { boardId, template: nextTpl });
+  };
+
+  const saveBoardPng = () => {
+    const boardId = getActiveBoardId();
+    const canvas = boardId === 'teacher' ? teacherCanvasRef.current : studentCanvasRef.current;
+    if (!canvas) return;
+    const a = document.createElement('a');
+    a.download = `TutionBoard-${roomCode || 'board'}-${Date.now()}.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+    showToast('Board image saved');
+  };
+
+  const exportBoardJson = () => {
+    const boardId = getActiveBoardId();
+    const data = JSON.stringify(ensureBoard(boardId), null, 2);
+    const blob = new Blob([data], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.download = `TutionBoard-${boardId}-${Date.now()}.json`;
+    a.href = URL.createObjectURL(blob);
+    a.click();
+  };
+
+  const triggerNewLine = () => {
+    const boardId = getActiveBoardId();
+    const cur = writeCursorsRef.current[boardId];
+    if (cur) {
+      cur.forceNewLine = true;
+      showToast('Next word will start on a new line');
+    } else {
+      writeCursorsRef.current[boardId] = {
+        startX: 0.08,
+        nextX: 0.08,
+        y: 0.14,
+        fontSize: 32,
+        forceNewLine: false,
+      };
+      showToast('Line start set');
+    }
+  };
+
+  // Auto-Write OCR Batch Pipeline
+  const runMagicBatch = useCallback(async () => {
+    const batch = pendingMagicRef.current;
+    const boardId = batch.boardId;
+    const strokes = batch.strokes.slice();
+    batch.strokes = [];
+    batch.boardId = null;
+    if (!boardId || strokes.length === 0) return;
+
+    setOcrBusy(true);
+    try {
+      const rows = groupStrokesByRow(strokes);
+      const canvas = boardId === 'teacher' ? teacherCanvasRef.current : studentCanvasRef.current;
+      const rect = canvas?.getBoundingClientRect();
+      const cssW = Math.max(360, rect?.width || 900);
+      const cssH = Math.max(240, rect?.height || 520);
+      const aspect = Number((cssW / cssH).toFixed(3));
+
+      for (const rowStrokes of rows) {
+        const tokens = splitRowIntoTokensWithSymbols(rowStrokes);
+        const parts = [];
+        for (const tok of tokens) {
+          if (tok.type === 'symbol') {
+            parts.push(tok.text);
+          } else {
+            const txt = await recognizeStrokesNativeOrCloud(tok.strokes, {
+              cssW,
+              cssH,
+              aspect,
+              captionTarget: stateRef.current.captionTarget,
+              serverUrl: stateRef.current.serverUrl,
+              geminiApiKey: stateRef.current.geminiApiKey,
+            });
+            if (txt && !/^[.,'`~_\-]+$/.test(txt)) parts.push(txt);
+          }
+        }
+
+        if (parts.length > 0) {
+          const text = parts.join(' ');
+          const { minX, minY } = renderStrokesCropDataUrl(rowStrokes);
+          const cur = writeCursorsRef.current[boardId];
+          const fontSize = cur ? cur.fontSize : 32;
+          const { wordW, spaceW, lineStepY } = measureHandwrittenNormalizedWidth(
+            canvas,
+            text,
+            fontSize,
+            stateRef.current.zoom
+          );
+
+          let placeX = minX;
+          let placeY = minY;
+          let startX = minX;
+
+          if (cur && cur.forceNewLine) {
+            startX = cur.startX;
+            placeX = cur.startX;
+            placeY = Math.min(0.88, cur.y + lineStepY);
+          } else if (cur && Math.abs(minY - cur.y) <= 0.065 && minX >= cur.startX - 0.04) {
+            startX = cur.startX;
+            placeX = cur.nextX;
+            placeY = cur.y;
+            if (placeX + wordW > 0.92) {
+              placeX = startX;
+              placeY = Math.min(0.88, cur.y + lineStepY);
+            }
+          } else if (cur && minY > cur.y + 0.055 && minY < cur.y + 0.16 && Math.abs(minX - cur.startX) < 0.14) {
+            startX = cur.startX;
+            placeX = cur.startX;
+            placeY = Math.min(0.88, cur.y + lineStepY);
+          }
+
+          writeCursorsRef.current[boardId] = {
+            startX,
+            nextX: placeX + wordW + spaceW,
+            y: placeY,
+            fontSize,
+            forceNewLine: false,
+          };
+
+          const removeIds = rowStrokes.map((s) => s.id);
+          const replacement = {
+            id: `${clientIdRef.current}-neat-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            kind: 'text',
+            tool: 'text',
+            color: stateRef.current.color,
+            opacity: stateRef.current.opacity,
+            width: stateRef.current.lineWidth,
+            points: [[Number(placeX.toFixed(4)), Number(placeY.toFixed(4))]],
+            text,
+            fontSize,
+            authorClientId: clientIdRef.current,
+            createdAt: Date.now(),
+          };
+          const removeSet = new Set(removeIds);
+          const b = ensureBoard(boardId);
+          b.strokes = b.strokes.filter((s) => !removeSet.has(s.id));
+          b.strokes.push(replacement);
+          renderBoardNow(boardId);
+          socketRef.current?.emit('board:replace-strokes', { boardId, removeIds, replacement });
+          showToast(`✨ ${text}`);
+        }
+      }
+    } finally {
+      setOcrBusy(false);
+    }
+  }, [ensureBoard, renderBoardNow, showToast]);
+
+  // Canvas Pointer Handler Hook
+  const attachCanvasHandlers = (getBoardIdFn) => {
+    let activeStroke = null;
+    let lastEmit = 0;
+
+    const getNorm = (canvas, e) => {
+      const rect = canvas.getBoundingClientRect();
+      return [
+        Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+        Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+      ];
+    };
+
+    return {
+      onPointerDown: (e) => {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        const canvas = e.currentTarget;
+        const boardId = getBoardIdFn();
+        const pt = getNorm(canvas, e);
+        const s = stateRef.current;
+
+        if (s.tool === 'picker') {
+          const rect = canvas.getBoundingClientRect();
+          const dpr = canvas.width / Math.max(1, rect.width);
+          const px = Math.min(canvas.width - 1, Math.max(0, Math.round((e.clientX - rect.left) * dpr)));
+          const py = Math.min(canvas.height - 1, Math.max(0, Math.round((e.clientY - rect.top) * dpr)));
+          const [r, g, b] = canvas.getContext('2d').getImageData(px, py, 1, 1).data;
+          const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+          setColor(hex);
+          setTool('pen');
+          showToast(`Picked ${hex}`);
+          return;
+        }
+
+        if (!canDrawOn(boardId)) {
+          showToast('Teacher board is locked');
+          return;
+        }
+
+        if (s.tool === 'fill') {
+          const fillStroke = {
+            id: `${clientIdRef.current}-fill-${Date.now()}`,
+            kind: 'fill_bg',
+            tool: 'fill',
+            color: s.color,
+            fill: s.color,
+            opacity: s.opacity,
+            points: [pt],
+            authorClientId: clientIdRef.current,
+            createdAt: Date.now(),
+          };
+          ensureBoard(boardId).strokes.push(fillStroke);
+          renderBoardNow(boardId);
+          socketRef.current?.emit('board:stroke-commit', { boardId, stroke: fillStroke });
+          return;
+        }
+
+        if (s.tool === 'text' || s.tool === 'sticky') {
+          setTextModal({ open: true, mode: s.tool, anchor: pt, boardId });
+          return;
+        }
+
+        canvas.setPointerCapture?.(e.pointerId);
+        activeStroke = {
+          id: `${clientIdRef.current}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          kind: SHAPE_KINDS.has(s.tool) ? s.tool : 'stroke',
+          tool: s.tool,
+          brushType: s.brushType,
+          seed: Math.floor(Math.random() * 99999),
+          color: s.role === 'teacher' && boardId.startsWith('student:') ? '#ef4444' : s.color,
+          opacity: s.opacity,
+          width: s.lineWidth,
+          points: [pt],
+          authorClientId: clientIdRef.current,
+          createdAt: Date.now(),
+        };
+        liveStrokeRef.current[boardId] = activeStroke;
+        renderBoardNow(boardId);
+      },
+
+      onPointerMove: (e) => {
+        if (!activeStroke) return;
+        const canvas = e.currentTarget;
+        const boardId = getBoardIdFn();
+        const pt = getNorm(canvas, e);
+
+        if (SHAPE_KINDS.has(activeStroke.kind)) {
+          activeStroke.points = [activeStroke.points[0], pt];
+        } else {
+          activeStroke.points.push(pt);
+        }
+        renderBoardNow(boardId);
+
+        const now = Date.now();
+        if (now - lastEmit > 32) {
+          lastEmit = now;
+          socketRef.current?.emit('board:stroke-live', { boardId, stroke: activeStroke });
+        }
+      },
+
+      onPointerUp: () => {
+        if (!activeStroke) return;
+        const boardId = getBoardIdFn();
+        const finished = activeStroke;
+        activeStroke = null;
+        delete liveStrokeRef.current[boardId];
+
+        if (stateRef.current.autoShape && finished.tool === 'pen') {
+          const snapped = detectSimpleShape(finished.points);
+          if (snapped) {
+            finished.kind = snapped.kind;
+            finished.points = snapped.points;
+          }
+        }
+
+        ensureBoard(boardId).strokes.push(finished);
+        renderBoardNow(boardId);
+        socketRef.current?.emit('board:stroke-commit', { boardId, stroke: finished });
+
+        if (stateRef.current.autoWrite && finished.tool === 'pen' && finished.kind === 'stroke') {
+          if (!isHorizontalBarStroke(finished.points)) {
+            const batch = pendingMagicRef.current;
+            if (batch.boardId && batch.boardId !== boardId) batch.strokes = [];
+            batch.boardId = boardId;
+            batch.strokes.push(finished);
+            clearTimeout(batch.timer);
+            batch.timer = setTimeout(runMagicBatch, 620);
+          }
+        }
+      },
+    };
+  };
+
+  const teacherHandlers = attachCanvasHandlers(() => 'teacher');
+  const studentHandlers = attachCanvasHandlers(getStudentBoardId);
+
+  const studentParticipants = participants.filter((p) => p.role !== 'teacher');
+  const activeStudentObj = participants.find((p) => `student:${p.clientId}` === getStudentBoardId());
+
+  if (!inClassroom) {
+    return (
+      <>
+        <LobbyView
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          serverOnline={serverOnline}
+          errorText={lobbyError}
+          isJoining={isJoining}
+          onCreateClass={handleCreateClass}
+          onJoinClass={handleJoinClass}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+        <SettingsModal
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          serverUrl={serverUrl}
+          geminiApiKey={geminiApiKey}
+          onSaveSettings={({ serverUrl: u, geminiApiKey: k }) => {
+            localStorage.setItem('tb_server_url', u);
+            localStorage.setItem('tb_gemini_key', k);
+            setServerUrl(u);
+            setGeminiApiKey(k);
+          }}
+        />
+      </>
+    );
+  }
+
+  return (
+    <div className="classroom-shell">
+      <TopHeaderBar
+        classTitle={classTitle}
+        roomCode={roomCode}
+        participantCount={participants.length}
+        role={role}
+        activeScreen={activeScreen}
+        onSelectScreen={setActiveScreen}
+        splitView={splitView}
+        onToggleSplit={() => setSplitView((v) => !v)}
+        allowStudentDraw={allowStudentDraw}
+        onToggleStudentDraw={() => {
+          const next = !allowStudentDraw;
+          setAllowStudentDraw(next);
+          socketRef.current?.emit('teacher:toggle-student-draw', {
+            boardId: 'teacher',
+            allow: next,
+          });
+        }}
+        spotlightActive={Boolean(spotlightBoardId)}
+        onToggleSpotlight={() => {
+          const target = spotlightBoardId ? null : getStudentBoardId();
+          setSpotlightBoardId(target);
+          socketRef.current?.emit('teacher:spotlight-board', { boardId: target });
+        }}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        zoom={zoom}
+        onZoomChange={(delta) => setZoom((z) => Math.max(0.8, Math.min(2, Number((z + delta).toFixed(2)))))}
+        template={activeTemplate}
+        onCycleTemplate={cycleTemplate}
+        onUndo={performUndo}
+        onRedo={performRedo}
+        onClear={performClear}
+        onSavePng={saveBoardPng}
+        onExportJson={exportBoardJson}
+        onCopyCode={() => {
+          navigator.clipboard?.writeText(roomCode);
+          showToast(`Copied Class Code ${roomCode}`);
+        }}
+        onOpenPeople={() => setDrawerTab('people')}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+
+      <div className="classroom-main">
+        <LeftPaintDock
+          color={color}
+          onSelectColor={setColor}
+          lineWidth={lineWidth}
+          onChangeWidth={setLineWidth}
+          opacity={opacity}
+          onChangeOpacity={setOpacity}
+        />
+
+        <main className="boards-stage">
+          <TopPaintDock
+            tool={tool}
+            onSelectTool={setTool}
+            brushType={brushType}
+            onSelectBrush={setBrushType}
+            autoWrite={autoWrite}
+            onToggleAutoWrite={() => setAutoWrite((v) => !v)}
+            autoShape={autoShape}
+            onToggleAutoShape={() => setAutoShape((v) => !v)}
+            ocrBusy={ocrBusy}
+            template={activeTemplate}
+            onCycleTemplate={cycleTemplate}
+            onNewLine={triggerNewLine}
+            theme={theme}
+          />
+
+          <div className={`boards-grid ${splitView ? 'split' : 'single'}`}>
+            {(splitView || activeScreen === 'teacher') ? (
+              <section className="board-pane">
+                <div className="board-pane-head">
+                  <span className="board-dot teacher" />
+                  <strong>Teacher Board</strong>
+                  <span className="board-sub">
+                    {role === 'teacher'
+                      ? 'Shared live with all students'
+                      : allowStudentDraw
+                      ? 'Collaborative mode enabled'
+                      : 'View only'}
+                  </span>
+                </div>
+                <canvas
+                  ref={teacherCanvasRef}
+                  className="board-canvas"
+                  {...teacherHandlers}
+                />
+              </section>
+            ) : null}
+
+            {(splitView || activeScreen === 'student') ? (
+              <section className="board-pane">
+                <div className="board-pane-head">
+                  <span className="board-dot student" />
+                  <strong>
+                    {role === 'teacher'
+                      ? `${activeStudentObj?.name || 'Student'} Board`
+                      : 'My Notebook Board'}
+                  </strong>
+                  {role === 'teacher' && studentParticipants.length > 0 ? (
+                    <div className="student-board-pills">
+                      {studentParticipants.map((st) => {
+                        const bId = `student:${st.clientId}`;
+                        return (
+                          <button
+                            key={st.clientId}
+                            type="button"
+                            className={`stu-pill ${selectedStudentBoardId === bId ? 'active' : ''}`}
+                            onClick={() => setSelectedStudentBoardId(bId)}
+                          >
+                            {st.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+                <canvas
+                  ref={studentCanvasRef}
+                  className="board-canvas"
+                  {...studentHandlers}
+                />
+              </section>
+            ) : null}
+          </div>
+
+          <BottomDock
+            micOn={micOn}
+            onToggleMic={toggleMic}
+            camOn={camOn}
+            onToggleCam={toggleCam}
+            onFlipCam={flipCamera}
+            screenSharing={screenSharing}
+            onToggleScreenShare={toggleScreenShare}
+            onLeaveClass={handleLeaveClass}
+            sttActive={sttActive}
+            onToggleStt={toggleStt}
+            captionsEnabled={captionsEnabled}
+            onToggleCaptions={() => setCaptionsEnabled((v) => !v)}
+            captionTarget={captionTarget}
+            onChangeCaptionTarget={(val) => {
+              setCaptionTarget(val);
+              localStorage.setItem('tb_caption_target', val);
+            }}
+            handRaised={handRaised}
+            onToggleHand={() => {
+              const next = !handRaised;
+              setHandRaised(next);
+              socketRef.current?.emit('media:state', { handRaised: next });
+            }}
+            role={role}
+            onOpenPeople={() => setDrawerTab('people')}
+            onOpenChat={() => {
+              setUnreadChat(0);
+              setDrawerTab('chat');
+            }}
+            unreadChat={unreadChat}
+            onSendHeart={() => {
+              spawnHeart(userName);
+              socketRef.current?.emit('board:reaction', { senderName: userName });
+            }}
+            hearts={hearts}
+            activeCaption={activeCaption}
+            localStream={localStreamState}
+            theme={theme}
+          />
+        </main>
+
+        <VideoSidebar
+          participants={participants}
+          localParticipant={participants.find((p) => p.socketId === socketRef.current?.id)}
+          localStream={localStreamState}
+          remoteStreams={remoteStreams}
+          relayFrames={relayFrames}
+          theme={theme}
+          onExpandParticipant={(participant) => setExpandedMedia({ type: 'participant', participant })}
+          onTeacherMute={(sid) => socketRef.current?.emit('teacher:mute-student', { targetSocketId: sid })}
+          screenShareInfo={screenShareInfo}
+          localScreenStream={localScreenStreamState}
+          onExpandScreenShare={() => setExpandedMedia({ type: 'screen' })}
+        />
+      </div>
+
+      <AnimatePresence>
+        {toastMsg ? (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="toast-banner"
+          >
+            {toastMsg}
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      <TextEntryModal
+        open={textModal.open}
+        mode={textModal.mode}
+        onClose={() => setTextModal((m) => ({ ...m, open: false }))}
+        onConfirm={(val) => {
+          const txt = val.trim();
+          const bId = textModal.boardId || getActiveBoardId();
+          setTextModal((m) => ({ ...m, open: false }));
+          if (!txt) return;
+          const stroke = {
+            id: `${clientIdRef.current}-${textModal.mode}-${Date.now()}`,
+            kind: textModal.mode,
+            tool: textModal.mode,
+            color,
+            fill: textModal.mode === 'sticky' ? '#fef08a' : undefined,
+            opacity,
+            width: lineWidth,
+            points: [textModal.anchor],
+            text: txt,
+            fontSize: 28,
+            authorClientId: clientIdRef.current,
+            createdAt: Date.now(),
+          };
+          ensureBoard(bId).strokes.push(stroke);
+          renderBoardNow(bId);
+          socketRef.current?.emit('board:stroke-commit', { boardId: bId, stroke });
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        serverUrl={serverUrl}
+        geminiApiKey={geminiApiKey}
+        onSaveSettings={({ serverUrl: u, geminiApiKey: k }) => {
+          localStorage.setItem('tb_server_url', u);
+          localStorage.setItem('tb_gemini_key', k);
+          setServerUrl(u);
+          setGeminiApiKey(k);
+        }}
+      />
+
+      <ExpandedMediaModal
+        media={expandedMedia}
+        localStream={localStreamState}
+        remoteStreams={remoteStreams}
+        relayFrames={relayFrames}
+        localScreenStream={localScreenStreamState}
+        screenShareInfo={screenShareInfo}
+        onClose={() => setExpandedMedia(null)}
+      />
+
+      <SideDrawer
+        tab={drawerTab}
+        onClose={() => setDrawerTab(null)}
+        onSwitchTab={(t) => {
+          if (t === 'chat') setUnreadChat(0);
+          setDrawerTab(t);
+        }}
+        participants={participants}
+        localRole={role}
+        onToggleDrawPermission={(sid, allow) => {
+          socketRef.current?.emit('teacher:toggle-student-draw', {
+            boardId: 'teacher',
+            targetSocketId: sid,
+            allow,
+          });
+        }}
+        onTeacherMute={(sid) => socketRef.current?.emit('teacher:mute-student', { targetSocketId: sid })}
+        messages={messages}
+        onSendChat={(text) => {
+          socketRef.current?.emit('chat:send', { senderName: userName, text });
+        }}
+      />
+    </div>
+  );
+}
