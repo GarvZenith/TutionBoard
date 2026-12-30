@@ -60,7 +60,7 @@ export function LobbyView({
                 state={isJoining ? 'working' : 'default'}
                 size={46}
                 color="#3b82f6"
-                glasses
+                glasses="round"
               />
             </motion.div>
             <div>
