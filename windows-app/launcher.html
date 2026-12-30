@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TutionBoard — Windows Desktop</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: #0f1219;
+      color: #f8fafc;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .card {
+      width: min(760px, 100%);
+      background: #181c26;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .head { display: flex; align-items: center; gap: 14px; }
+    .badge {
+      width: 50px; height: 50px; border-radius: 14px;
+      background: linear-gradient(135deg, #3b82f6, #10b981);
+      color: #fff; font-weight: 800; font-size: 20px;
+      display: grid; place-items: center;
+    }
+    h1 { font-size: 22px; }
+    .sub { color: #94a3b8; font-size: 14px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .box {
+      border: 1px solid rgba(148, 163, 184, 0.2); border-radius: 14px;
+      padding: 18px; background: #222836;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .box h2 { font-size: 17px; }
+    .box p { font-size: 13px; color: #cbd5e1; line-height: 1.45; }
+    input {
+      width: 100%; padding: 10px 12px; border: 1.5px solid rgba(148, 163, 184, 0.25);
+      border-radius: 10px; font-size: 14px; outline: none;
+      background: #0f1219; color: #f8fafc;
+    }
+    input:focus { border-color: #3b82f6; }
+    button {
+      border: none; border-radius: 10px; padding: 11px 16px;
+      font-size: 14px; font-weight: 700; cursor: pointer;
+    }
+    .btn-primary { background: #3b82f6; color: #fff; }
+    .btn-accent { background: #10b981; color: #fff; }
+    .status {
+      font-size: 13px; color: #6ee7b7; background: rgba(16, 185, 129, 0.16);
+      padding: 10px 12px; border-radius: 10px; display: none;
+    }
+    .err {
+      font-size: 13px; color: #fca5a5; background: rgba(239, 68, 68, 0.18);
+      padding: 10px 12px; border-radius: 10px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <div class="badge">TB</div>
+      <div>
+        <h1>TutionBoard — Windows Desktop</h1>
+        <p class="sub">Connect Teachers and Students anywhere across the Internet or on local Wi-Fi</p>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="box">
+        <h2>1. Connect to Cloud Classroom (Anywhere)</h2>
+        <p>Recommended for teaching students in other cities (e.g. Lucknow to Haryana). Works automatically with the Android APK.</p>
+        <input id="remoteUrl" type="url" placeholder="https://server-production-deed11e6.up.railway.app" />
+        <button id="joinBtn" class="btn-accent">Open Cloud Classroom</button>
+      </div>
+
+      <div class="box">
+        <h2>2. Host Local Server (Same Wi-Fi Only)</h2>
+        <p>Start a local classroom server on this Windows PC for students on the exact same Wi-Fi router.</p>
+        <button id="hostBtn" class="btn-primary">Start Local Server &amp; Open</button>
+      </div>
+    </div>
+
+    <div id="statusBox" class="status"></div>
+    <div id="errBox" class="err"></div>
+  </div>
+
+  <script>
+    const DEFAULT_CLOUD = 'https://server-production-deed11e6.up.railway.app';
+    const remoteInput = document.getElementById('remoteUrl');
+    const saved = localStorage.getItem('tution_win_server_v2');
+    remoteInput.value = saved || DEFAULT_CLOUD;
+
+    const statusBox = document.getElementById('statusBox');
+    const errBox = document.getElementById('errBox');
+
+    function showErr(msg) {
+      errBox.textContent = msg;
+      errBox.style.display = 'block';
+    }
+
+    document.getElementById('joinBtn').addEventListener('click', async () => {
+      errBox.style.display = 'none';
+      const url = remoteInput.value.trim().replace(/\/$/, '');
+      if (!url) return showErr('Please enter a valid Server URL');
+      localStorage.setItem('tution_win_server_v2', url);
+      try {
+        await window.WindowsApp.openClassroom(url);
+      } catch (e) {
+        showErr('Could not connect to server: ' + e.message);
+      }
+    });
+
+    document.getElementById('hostBtn').addEventListener('click', async () => {
+      errBox.style.display = 'none';
+      try {
+        const res = await window.WindowsApp.startLocalServer(3000);
+        if (!res.ok) throw new Error('Server start failed');
+        const lanList = (res.addresses || []).map(a => `http://${a.address}:${res.port}`).join(', ');
+        statusBox.textContent = `Local server started! Wi-Fi LAN URLs: ${lanList || 'http://localhost:' + res.port}`;
+        statusBox.style.display = 'block';
+        await window.WindowsApp.openClassroom(`http://localhost:${res.port}`);
+      } catch (e) {
+        showErr('Could not start local server: ' + e.message);
+      }
+    });
+  </script>
+</body>
+</html>

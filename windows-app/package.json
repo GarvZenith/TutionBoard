@@ -1,0 +1,19 @@
+{
+  "name": "tutionboard-windows",
+  "version": "1.0.0",
+  "description": "TutionBoard Windows Desktop Software (Student & Teacher)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack:win": "node scripts/build-win.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "electron": "^35.1.5"
+  }
+}

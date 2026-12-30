@@ -1,0 +1,4 @@
+node_modules/
+ink/InkWorker.exe
+*.log
+.DS_Store

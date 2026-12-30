@@ -1,0 +1,22 @@
+# Dependencies & build caches
+node_modules/
+.build-cache/
+
+# Windows Electron build artifacts
+windows-app/dist/
+windows-app/bundled-server/
+
+# Android Gradle & build outputs
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+*.iml
+
+# Compiled Windows Ink helper (source InkWorker.cs is tracked)
+server/ink/InkWorker.exe
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
